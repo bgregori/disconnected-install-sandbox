@@ -12,16 +12,40 @@
 # it first. It is applied whenever STIG is, so the rules are in place before
 # anything tries to start a container.
 #
-# HONEST CAVEAT, 2026-10-12: these rules are Red Hat's documented workaround
-# and they are NOT proven to fix the failure above on this fleet. On a STIG'd
-# host here, `crun --version` fails as root and succeeds as an unprivileged
-# user, with the rules loaded and compiled, with crun and libsystemd both in
-# fapolicyd's trust database, and with no audit record from any subsystem.
-# The compiled ruleset also contains `allow perm=open all : all`, which should
-# make an open impossible to deny. So the real cause of the rootful failure is
-# still unidentified -- see the rootless note in roles/keycloak_idp. Keeping
-# the rules because they are the documented guidance and cost nothing; do not
-# assume they are what makes containers work.
+# ROOT CAUSE, found 2026-11-21 on launcher-demo's home-gw (RHEL 9.9, fapolicyd 2.0.1,
+# crun 1.29.1, FIPS + STIG). This supersedes the 2026-10-12 caveat that the cause was unknown.
+#
+# crun re-executes itself on every run, a defence against CVE-2019-5736. As root it first uses a
+# read-only bind mount of its own binary that is detached from the filesystem tree (a memfd
+# named "crun_cloned:/proc/self/exe" is only the fallback, and what unprivileged users get).
+# Corrected 2026-11-22 per launcher-demo docs/research/04; the earlier note said memfd. Consequences:
+#   1. fapolicyd cannot resolve the detached file, so it sees only ld.so and the libraries being
+#      opened, and classifies the process as pattern=ld_so with subj_trust=0.
+#   2. The kernel renders the detached path as "/" (audit shows exe="/", comm="3" from the fd
+#      exec). Red Hat's documented crun rule (exe=/crun) never matches any crun version; the
+#      runc rule (exe=/runc) is correct for runc 1.2+, which seals itself on a private overlay.
+# Tracked upstream as RHEL-37912 (crun, exe=/, component fapolicyd), open as of 2026-11-18.
+# The process then falls through to "deny_audit perm=any pattern=ld_so : all": first it can't
+# load libsystemd, then it can't open its own oci-log, config.json or rootfs files.
+# Rootless works because the user-side path matches the exe=/usr/bin/crun rule instead.
+#
+# Evidence: denial counter +2 per root `crun --version`, +0 as a user; FANOTIFY records with
+# fan_info=<deny rule>, subj_trust=0, exe="/"; strace shows the EPERM after the execveat.
+# Note that `ausearch -m FANOTIFY` returned nothing on that host; the records were in
+# /var/log/audit/audit.log ($2 == "type=FANOTIFY"). That is probably why the cause hid before.
+#
+# Fix: three rules for root processes whose exe is "/" (crun's detached self re-exec):
+#   - trusted objects: anything (libraries from the rpm trust db)
+#   - untrusted shared libraries: still denied (keeps the point of the ld_so rule)
+#   - any other object: open only (logs, config, container content)
+# Security note: rule 3 also lets that process open untrusted executables, not only data;
+# exploiting it needs root plus CAP_SYS_ADMIN (to create the detached mount). Candidate
+# hardening, untested: deny_audit lines for ftype=application/x-executable and %languages
+# before rule 3 (docs/research/04). Untrusted libraries stay blocked; tested with
+# LD_PRELOAD of a copied library as root. Verified on home-gw: rootful and --privileged
+# containers run, rootful `podman build` RUN steps work, no new denials, STIG scan unchanged.
+# Owner-approved deviation (2026-11-21). Report the stale exe=/crun guidance to Red Hat
+# (Customer Portal solution 7072618).
 
 - name: create the fapolicyd rules directory
   ansible.builtin.file:
@@ -31,10 +55,9 @@
     group: root
     mode: "0750"
 
-# The runc rules are Red Hat's documented workaround, quoted verbatim; the
-# crun pair is the same workaround with the exe path swapped, which is what
-# the matching Customer Portal solution (7072618) says to do -- crun, not
-# runc, is the default OCI runtime on RHEL 9.
+# The first four lines are Red Hat's documented workaround (runc verbatim; crun with the exe
+# path swapped, per Customer Portal solution 7072618). The last three are the fix for current
+# crun's detached re-exec described above; without them rootful containers do not start.
 - name: allow the oci runtime to load its libraries under fapolicyd
   ansible.builtin.copy:
     content: |
@@ -42,6 +65,9 @@
       allow perm=any uid=0 pattern=ld_so exe=/runc : trust=1
       allow perm=any pattern=ld_so exe=/usr/bin/crun : all
       allow perm=any uid=0 pattern=ld_so exe=/crun : trust=1
+      allow perm=any uid=0 pattern=ld_so exe=/ : trust=1
+      deny_audit perm=any uid=0 pattern=ld_so exe=/ : ftype=application/x-sharedlib
+      allow perm=open uid=0 pattern=ld_so exe=/ : all
     dest: /etc/fapolicyd/rules.d/25-oci-runtime.rules
     owner: root
     group: root
