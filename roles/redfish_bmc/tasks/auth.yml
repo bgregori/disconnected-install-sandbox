@@ -1,0 +1,60 @@
+---
+# Basic authentication for sushy-emulator. The password is generated here, on
+# the KVM host, once; it never reaches the controller's disk or the log.
+# sushy reads an htpasswd file and accepts bcrypt entries only, so the entry is
+# written with python3-bcrypt, which sushy-tools already pulled in -- no
+# httpd-tools needed on a STIG host.
+- name: generate the redfish password
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      umask 077
+      python3 -c 'import secrets; print(secrets.token_urlsafe(24))' > {{ redfish_bmc_auth_password_file | quote }}
+    creates: "{{ redfish_bmc_auth_password_file }}"
+    executable: /bin/bash
+
+- name: read the redfish password
+  ansible.builtin.slurp:
+    src: "{{ redfish_bmc_auth_password_file }}"
+  register: redfish_bmc_auth_password_raw
+  no_log: true
+
+- name: hold the redfish password for the checks below
+  ansible.builtin.set_fact:
+    redfish_bmc_auth_password: "{{ redfish_bmc_auth_password_raw.content | b64decode | trim }}"
+  no_log: true
+
+# Rewritten only when the file does not hold a valid entry for this user and
+# password, so the mtime -- which the freshness check below compares against
+# the running process -- moves only on a real change.
+- name: check the htpasswd entry
+  ansible.builtin.command:
+    cmd: >-
+      python3 -c 'import bcrypt, os, sys;
+      u, p = os.environ["U"], os.environ["P"].encode();
+      e = [l.strip().split(":", 1) for l in open(sys.argv[1]) if ":" in l];
+      sys.exit(0 if any(n == u and bcrypt.checkpw(p, h.encode()) for n, h in e) else 1)'
+      {{ redfish_bmc_auth_file }}
+  environment:
+    U: "{{ redfish_bmc_auth_user }}"
+    P: "{{ redfish_bmc_auth_password }}"
+  register: redfish_bmc_auth_check
+  changed_when: false
+  failed_when: false
+  no_log: true
+
+- name: write the htpasswd entry
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      umask 077
+      python3 -c 'import bcrypt, os; print(os.environ["U"] + ":" + bcrypt.hashpw(os.environ["P"].encode(), bcrypt.gensalt()).decode())' \
+        > {{ redfish_bmc_auth_file | quote }}
+    executable: /bin/bash
+  environment:
+    U: "{{ redfish_bmc_auth_user }}"
+    P: "{{ redfish_bmc_auth_password }}"
+  when: redfish_bmc_auth_check.rc != 0
+  changed_when: true
+  no_log: true
+  notify: restart sushy-emulator

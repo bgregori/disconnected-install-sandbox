@@ -229,6 +229,24 @@ it. No `-k` is needed, because the hosts carry the sandbox root CA as a trust an
 The ISO server on 8888 is separate and stays plain HTTP, so the `Image` URL below is
 `http://`, not a typo.
 
+### If the BMC requires a password
+
+A sandbox built with `-e redfish_auth=true` puts HTTP basic authentication in front of
+sushy-emulator, and every `curl` below then gets `401 Unauthorized` until it sends
+credentials. The password was generated on the KVM host and only exists there. Hand it
+to curl once, through a netrc file, so the commands below work unchanged and the
+password never appears on a command line or in shell history:
+
+```bash
+# On the host you run the curl commands from
+umask 077
+printf 'machine 10.0.2.30 login admin password %s\n' \
+  "$(ssh ec2-user@10.0.2.30 sudo cat /etc/sushy/auth-password)" > ~/.netrc-redfish
+echo "netrc-file = \"$HOME/.netrc-redfish\"" >> ~/.curlrc
+```
+
+Skip this on a sandbox built without `redfish_auth`; nothing below changes.
+
 ### Find the VM system UUID
 
 ```bash

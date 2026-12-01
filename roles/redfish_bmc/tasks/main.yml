@@ -22,6 +22,10 @@
   ansible.builtin.include_tasks: tls.yml
   when: redfish_bmc_tls | bool
 
+- name: set up basic authentication
+  ansible.builtin.include_tasks: auth.yml
+  when: redfish_bmc_auth | bool
+
 - name: deploy sushy-emulator configuration
   ansible.builtin.template:
     src: sushy-emulator.conf.j2
@@ -69,6 +73,10 @@
       set -o pipefail
       started=$(date -d "$(systemctl show sushy-emulator -p ActiveEnterTimestamp --value)" +%s 2>/dev/null || echo 0)
       newest=$(stat -c %Y {{ redfish_bmc_config_path }})
+      {% if redfish_bmc_auth | bool %}
+      auth=$(stat -c %Y {{ redfish_bmc_auth_file }} 2>/dev/null || echo 0)
+      [ "$auth" -gt "$newest" ] && newest=$auth
+      {% endif %}
       {% if redfish_bmc_tls | bool %}
       cert=$(stat -c %Y {{ redfish_bmc_tls_cert }} 2>/dev/null || echo 0)
       [ "$cert" -gt "$newest" ] && newest=$cert
@@ -90,6 +98,9 @@
     url: "{{ redfish_bmc_url }}/redfish/v1/"
     method: GET
     status_code: 200
+    url_username: "{{ redfish_bmc_auth_user if redfish_bmc_auth | bool else omit }}"
+    url_password: "{{ redfish_bmc_auth_password if redfish_bmc_auth | bool else omit }}"
+    force_basic_auth: "{{ redfish_bmc_auth | bool }}"
   register: redfish_bmc_health_check
   retries: 6
   delay: 10
@@ -101,4 +112,7 @@
     method: GET
     return_content: true
     status_code: 200
+    url_username: "{{ redfish_bmc_auth_user if redfish_bmc_auth | bool else omit }}"
+    url_password: "{{ redfish_bmc_auth_password if redfish_bmc_auth | bool else omit }}"
+    force_basic_auth: "{{ redfish_bmc_auth | bool }}"
   register: redfish_bmc_systems_result

@@ -443,11 +443,23 @@
           like this with no config; rerun Phase 2 to reconfigure it.
         success_msg: sushy-emulator is active
 
+    # With redfish_auth the BMC refuses anonymous requests; the password only
+    # exists on this host (redfish_bmc wrote it), so read it from here.
+    - name: read the redfish password
+      ansible.builtin.slurp:
+        src: "{{ redfish_auth_password_file }}"
+      register: validate_redfish_password
+      no_log: true
+      when: redfish_auth | bool
+
     - name: verify redfish api responds
       ansible.builtin.uri:
         url: "{{ redfish_url }}/redfish/v1/"
         method: GET
         status_code: 200
+        url_username: "{{ redfish_auth_user if redfish_auth | bool else omit }}"
+        url_password: "{{ (validate_redfish_password.content | b64decode | trim) if redfish_auth | bool else omit }}"
+        force_basic_auth: "{{ redfish_auth | bool }}"
       register: validate_redfish
 
     - name: verify redfish lists systems
@@ -456,7 +468,18 @@
         method: GET
         return_content: true
         status_code: 200
+        url_username: "{{ redfish_auth_user if redfish_auth | bool else omit }}"
+        url_password: "{{ (validate_redfish_password.content | b64decode | trim) if redfish_auth | bool else omit }}"
+        force_basic_auth: "{{ redfish_auth | bool }}"
       register: validate_redfish_systems
+
+    # Proves the credentials are actually required, not merely accepted.
+    - name: verify redfish refuses anonymous requests
+      ansible.builtin.uri:
+        url: "{{ redfish_url }}/redfish/v1/Systems/"
+        method: GET
+        status_code: 401
+      when: redfish_auth | bool
 
     - name: report redfish systems count
       ansible.builtin.debug:
