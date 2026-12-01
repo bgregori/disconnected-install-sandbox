@@ -16,6 +16,9 @@ $TTL 86400
 {{ "%-10s" | format(record.name) }} IN  A    {{ record.ip }}
 {% endif %}
 {% endfor %}
+{% for record in bind_dns_extra_records %}
+{{ "%-10s" | format(record.name) }} IN  A    {{ record.ip }}
+{% endfor %}
 {% for node in bind_dns_ocp_nodes %}
 {{ "%-10s" | format(node.hostname) }} IN  A    {{ node.ip }}
 {% endfor %}

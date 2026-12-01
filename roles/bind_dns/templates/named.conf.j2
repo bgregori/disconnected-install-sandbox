@@ -21,6 +21,16 @@ logging {
     category default { default_log; };
 };
 
+{% if bind_dns_dynamic_zone | length > 0 %}
+include "{{ bind_dns_dynamic_key_file }}";
+
+zone "{{ bind_dns_dynamic_zone }}" IN {
+    type master;
+    file "{{ bind_dns_dynamic_zone_file }}";
+    allow-update { key "{{ bind_dns_dynamic_key_name }}"; };
+};
+
+{% endif %}
 zone "{{ bind_dns_zone }}" IN {
     type master;
     file "db.{{ bind_dns_zone }}";

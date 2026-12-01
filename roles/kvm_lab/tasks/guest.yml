@@ -1,0 +1,20 @@
+---
+# The guests' half of the lab, run ON each lab VM (playbooks/kvm_lab.yml adds
+# them to the inventory with the KVM host as SSH jump host). Everything the
+# KVM host cannot do from outside the VM: wait for first boot to finish, then
+# FIPS mode, which needs a reboot and a check from inside.
+
+# cloud-init status exits 0 when done, 2 when done with recoverable errors
+# (still a usable VM -- the message is in cloud-init-output.log), 1 on error.
+- name: wait for cloud-init to finish
+  ansible.builtin.command:
+    cmd: cloud-init status --wait
+  register: kvm_lab_cloud_init
+  changed_when: false
+  failed_when: kvm_lab_cloud_init.rc not in [0, 2]
+
+- name: enable and verify fips mode
+  ansible.builtin.include_role:
+    name: rhel_hardening
+    tasks_from: fips.yml
+  when: kvm_lab_guest_fips | default(false) | bool

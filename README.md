@@ -408,7 +408,7 @@ roles/kvm_host         Phase 2 — KVM/libvirt host with OCP node VMs (optional)
 roles/redfish_bmc      Phase 2 — sushy-emulator Redfish BMC (optional)
 roles/rhel_hardening   Phase 2 — FIPS 140-3 + DISA STIG
 roles/ocp_node_prep    Validation — OCP node prerequisites (DNS, NTP, FIPS checks)
-roles/kvm_lab          Optional — lab networks + target VMs inside the KVM host
+roles/kvm_lab          Optional — lab networks, target VMs, Redfish-only guests (playbooks/kvm_lab.yml)
 inventory/             Dynamic inventory (aws_ec2 plugin) + group_vars
 artifacts/pki/         Sandbox root CA + pre-issued cluster certificates (gitignored)
 docs/                  Operational guides (agent-based-install)

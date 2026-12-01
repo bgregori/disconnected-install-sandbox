@@ -1,0 +1,32 @@
+---
+# Key and zone file are created once and then left alone. tsig-keygen would
+# mint a new secret on every run, and named owns the zone file after the
+# first update (it writes a .jnl journal and syncs it back), so re-rendering
+# either would throw away state a client depends on.
+- name: generate the tsig key
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      umask 027
+      tsig-keygen -a hmac-sha256 {{ bind_dns_dynamic_key_name | quote }} > {{ bind_dns_dynamic_key_file | quote }}
+    creates: "{{ bind_dns_dynamic_key_file }}"
+    executable: /bin/bash
+  notify: restart named
+
+- name: set ownership on the tsig key
+  ansible.builtin.file:
+    path: "{{ bind_dns_dynamic_key_file }}"
+    owner: root
+    group: named
+    mode: "0640"
+    setype: named_conf_t
+
+- name: create the dynamic zone file
+  ansible.builtin.template:
+    src: db.dynamic.j2
+    dest: "/var/named/{{ bind_dns_dynamic_zone_file }}"
+    owner: named
+    group: named
+    mode: "0640"
+    force: false
+  notify: restart named

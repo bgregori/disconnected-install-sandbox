@@ -1,0 +1,42 @@
+<domain type='kvm'>
+  <name>{{ kvm_lab_bmc_vm.name }}</name>
+  <memory unit='MiB'>{{ kvm_lab_bmc_vm.memory_mb }}</memory>
+  <vcpu placement='static'>{{ kvm_lab_bmc_vm.vcpu }}</vcpu>
+  <os>
+    <type arch='x86_64' machine='pc-q35-rhel9.4.0'>hvm</type>
+    <boot dev='hd'/>
+    <boot dev='cdrom'/>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+  </features>
+  <cpu mode='host-passthrough' check='none'/>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='{{ kvm_lab_dir }}/{{ kvm_lab_bmc_vm.name }}.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+    </disk>
+    <interface type='bridge'>
+      <source bridge='{{ (kvm_lab_networks | selectattr('name', 'equalto', kvm_lab_bmc_vm.network) | first).bridge }}'/>
+      <mac address='{{ kvm_lab_bmc_vm.mac }}'/>
+      <model type='virtio'/>
+    </interface>
+    <graphics type='vnc' port='-1' autoport='yes' listen='127.0.0.1'/>
+    <video>
+      <model type='vga'/>
+    </video>
+    <serial type='pty'>
+      <target port='0'/>
+    </serial>
+    <console type='pty'>
+      <target type='serial' port='0'/>
+    </console>
+  </devices>
+</domain>

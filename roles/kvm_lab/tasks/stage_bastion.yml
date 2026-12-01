@@ -17,7 +17,7 @@
     cmd: >-
       dnf download --resolve --alldeps
       --destdir={{ kvm_lab_bastion_repo_dir }}/{{ kvm_lab_bastion_repo_name }}
-      {{ kvm_lab_bastion_packages | join(' ') }}
+      {{ kvm_lab_stage_packages | join(' ') }}
   register: kvm_lab_dnf_download
   changed_when: "'No package downloaded' not in kvm_lab_dnf_download.stdout"
 

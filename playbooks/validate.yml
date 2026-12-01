@@ -485,6 +485,116 @@
       ansible.builtin.debug:
         msg: "Redfish BMC: {{ validate_redfish_systems.json.Members | length }} systems registered"
 
+# Lab targets (roles/kvm_lab via playbooks/kvm_lab.yml). Checked only when
+# the run is given lab variables -- pass the same vars file as the build.
+- name: validate the kvm lab
+  hosts: role_kvm
+  gather_facts: false
+
+  tasks:
+    - name: read the state of each lab vm
+      ansible.builtin.command:
+        cmd: "virsh domstate {{ item.name }}"
+      register: validate_lab_domstate
+      changed_when: false
+      failed_when: false
+      loop: "{{ kvm_lab_vms | default([]) }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: kvm_lab_vms is defined
+
+    - name: assert every lab vm is running
+      ansible.builtin.assert:
+        that:
+          - item.stdout | trim == 'running'
+        fail_msg: >-
+          Lab VM {{ item.item.name }} is '{{ item.stdout | trim or item.stderr | trim }}'.
+          Rerun playbooks/kvm_lab.yml with the same vars.
+        success_msg: "lab vm {{ item.item.name }} is running"
+      loop: "{{ validate_lab_domstate.results | default([]) }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: kvm_lab_vms is defined
+
+    - name: check each lab vm answers ssh on its primary address
+      ansible.builtin.wait_for:
+        host: >-
+          {{ (((item.nics | default([{'ip': item.ip}]))
+               | selectattr('gateway', 'defined') | selectattr('gateway') | list)
+              or item.nics | default([{'ip': item.ip}])) | map(attribute='ip') | first }}
+        port: 22
+        timeout: 15
+      loop: "{{ kvm_lab_vms | default([]) }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: kvm_lab_vms is defined
+
+    - name: read the redfish-only guests
+      ansible.builtin.command:
+        cmd: "virsh domstate {{ item.name }}"
+      register: validate_lab_bmc
+      changed_when: false
+      failed_when: validate_lab_bmc.rc != 0
+      loop: "{{ kvm_lab_bmc_vms | default([]) }}"
+      loop_control:
+        label: "{{ item.name }} is defined"
+
+    - name: assert the redfish bmc lists the redfish-only guests too
+      ansible.builtin.assert:
+        that:
+          - >-
+            validate_redfish_systems.json.Members | length
+            >= (ocp_nodes | length) + (kvm_lab_bmc_vms | default([]) | length)
+        fail_msg: >-
+          sushy-emulator lists {{ validate_redfish_systems.json.Members | length }} systems; expected
+          the {{ ocp_nodes | length }} OCP nodes plus {{ kvm_lab_bmc_vms | default([]) | length }}
+          Redfish-only guests.
+        success_msg: "Redfish BMC lists the OCP nodes and {{ kvm_lab_bmc_vms | length }} Redfish-only guest(s)"
+      when: kvm_lab_bmc_vms | default([]) | length > 0
+
+    - name: list the lab ingress policy rules
+      ansible.builtin.command:
+        cmd: "firewall-cmd --permanent --policy={{ kvm_lab_ingress_policy | default('sandbox-lab-in') }} --list-rich-rules"
+      register: validate_lab_ingress
+      changed_when: false
+      failed_when: false
+      when: kvm_lab_ingress_rules | default([]) | length > 0
+
+    - name: assert the cluster can reach the lab
+      ansible.builtin.assert:
+        that:
+          - validate_lab_ingress.rc == 0
+          - validate_lab_ingress.stdout_lines | length > 0
+        fail_msg: >-
+          kvm_lab_ingress_rules is set but the {{ kvm_lab_ingress_policy | default('sandbox-lab-in') }}
+          policy is missing or empty. Rerun playbooks/kvm_lab.yml.
+        success_msg: "lab ingress policy: {{ validate_lab_ingress.stdout_lines | length }} rule(s)"
+      when: kvm_lab_ingress_rules | default([]) | length > 0
+
+    # getent, like the dns checks above: this host has no bind-utils, and its
+    # resolver is the services host, so this also proves the path clients use.
+    - name: resolve the lab names
+      ansible.builtin.command:
+        cmd: "getent ahostsv4 {{ item.name }}.{{ cluster_domain }}"
+      register: validate_lab_dns
+      changed_when: false
+      failed_when: >-
+        validate_lab_dns.rc != 0
+        or validate_lab_dns.stdout_lines | map('split') | map('first') | first | default('') != item.ip
+      loop: "{{ bind_dns_extra_records | default([]) }}"
+      loop_control:
+        label: "{{ item.name }} -> {{ item.ip }}"
+
+    # An SOA query needs dig, which only the services host carries.
+    - name: check the dynamic update zone answers
+      ansible.builtin.command:
+        cmd: "dig @{{ services_private_ip }} +short {{ bind_dns_dynamic_zone }} SOA"
+      register: validate_dyn_zone
+      changed_when: false
+      delegate_to: "{{ groups['role_services'][0] }}"
+      failed_when: validate_dyn_zone.stdout | trim | length == 0
+      when: bind_dns_dynamic_zone | default('') | length > 0
+
 - name: validate keycloak oidc issuer
   hosts: role_services
   gather_facts: false

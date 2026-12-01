@@ -50,6 +50,78 @@ kvm_lab_vms:
         clients: 192.168.20.0/24
         options: rw,sync,no_root_squash
 
+# --- VM schema extensions ------------------------------------------------
+#
+# A kvm_lab_vms entry takes either the single-NIC keys above (network, ip,
+# mac) or a `nics` list, for a multi-homed VM such as a router:
+#
+#   nics:
+#     - {network: mgmt, ip: 192.168.20.11, mac: "52:54:00:1b:00:0b", gateway: true}
+#     - {network: dmz, ip: 192.168.30.11, mac: "52:54:00:1b:01:0b"}
+#
+# Exactly one NIC carries the default route: the one with gateway: true, else
+# the first. Give a VM one default route and reach it on that NIC only: a
+# reply leaving by another NIC is dropped by strict reverse-path filtering
+# (the STIG default) on the far side.
+#
+# Also optional per VM:
+#   fips: true      FIPS mode, enabled and verified over SSH by
+#                   playbooks/kvm_lab.yml (tasks/guest.yml); needs a reboot
+#   packages: [...] extra RPMs, staged into the bastion repo automatically
+#
+# A network may set `dns: [<ip>, ...]` as its VMs' resolvers. Those only
+# answer if kvm_lab_egress_rules lets the segment reach them.
+
+# Define-only guests for Redfish demos: a libvirt domain with a blank disk, a
+# CD-ROM for virtual media and a NIC, never started here. sushy-emulator lists
+# every libvirt domain, so these appear as Redfish systems on their own.
+#   - {name: spare-node, network: mgmt, mac: "52:54:00:1b:00:28", vcpu: 2, memory_mb: 4096, disk_gb: 40}
+kvm_lab_bmc_vms: []
+
+# Inbound to the lab from the OCP node bridge on the KVM host: a firewalld
+# policy from that bridge's zone to the lab zone, one rich rule per source x
+# port. Empty means no policy, and nothing from the cluster gets in -- the
+# default. The cluster reaches the lab by routing: its nodes use the KVM host
+# as next hop, and pods leave SNATed to their node's IP, so the node IPs are
+# the sources to name.
+#   - {sources: ["10.0.2.100/32"], destination: 192.168.20.0/24, ports: [22/tcp, 5986/tcp]}
+kvm_lab_ingress_rules: []
+# firewalld caps policy names at 18 characters (INVALID_NAME otherwise).
+kvm_lab_ingress_policy: sandbox-lab-in
+# kvm_host's bridge for the OCP node VMs. Its firewalld zone (or the default
+# zone, if it has none) is the ingress side of the policy above.
+kvm_lab_cluster_bridge: virbr1
+
+# Outbound from the lab beyond the bastion repo, added to the same
+# masqueraded policy (kvm_lab_repo_policy). One entry per destination + port.
+#   - {destination: 10.0.2.104/32, port: 443/tcp}
+kvm_lab_egress_rules: []
+
+# The two rule lists above as rich rules in firewalld's canonical order, so
+# tasks/policy.yml can compare them with firewalld's own listing. Rendered as
+# YAML text and parsed, like ocp_nodes, to stay a list under ansible-core 2.19+.
+kvm_lab_egress_rule_strings: "{{ (kvm_lab_egress_rule_yaml | from_yaml) or [] }}"
+kvm_lab_egress_rule_yaml: |
+  {% for r in kvm_lab_egress_rules %}
+  {% set pp = r.port.split('/') %}
+  - 'rule family="ipv4" destination address="{{ r.destination }}" port port="{{ pp[0] }}" protocol="{{ pp[1] }}" accept'
+  {% endfor %}
+kvm_lab_ingress_rule_strings: "{{ (kvm_lab_ingress_rule_yaml | from_yaml) or [] }}"
+kvm_lab_ingress_rule_yaml: |
+  {% for r in kvm_lab_ingress_rules %}
+  {% for src in r.sources %}
+  {% for port in r.ports %}
+  {% set pp = port.split('/') %}
+  - 'rule family="ipv4" source address="{{ src }}" destination address="{{ r.destination }}" port port="{{ pp[0] }}" protocol="{{ pp[1] }}" accept'
+  {% endfor %}
+  {% endfor %}
+  {% endfor %}
+
+# The guests' half (tasks/guest.yml) runs from the controller over SSH, with
+# the KVM host as the jump host from the ssh config infra_ssh_config writes.
+kvm_lab_ssh_config_file: "~/.ssh/config.d/disconnected-sandbox"
+kvm_lab_ssh_jump_host: kvm-sandbox
+
 kvm_lab_dir: /var/lib/libvirt/images/lab
 kvm_lab_os_variant: rhel9.0
 kvm_lab_vm_wait_timeout: 900
@@ -82,6 +154,9 @@ kvm_lab_repo_policy: sandbox-lab-repo
 #   version must match exactly. Staging every sssd/libsss package the hosts
 #   carry lets dnf upgrade the family in lockstep to the staged version. The
 #   guest image gets the same treatment, whatever sssd it was built with.
+#
+# Every VM's own `packages`, and crypto-policies-scripts for fips VMs, are
+# added to this list automatically (kvm_lab_stage_packages below).
 kvm_lab_bastion_packages:
   - nfs-utils
   - xorriso
@@ -94,6 +169,14 @@ kvm_lab_bastion_packages:
   - libsss_nss_idmap
   - libsss_sudo
   - libsss_certmap
+
+kvm_lab_stage_packages: >-
+  {{ (kvm_lab_bastion_packages
+      + (kvm_lab_vms | map(attribute='packages', default=[]) | flatten)
+      + (['crypto-policies-scripts']
+         if kvm_lab_vms | selectattr('fips', 'defined') | selectattr('fips') | list | length > 0
+         else []))
+     | unique }}
 
 # Must match bastion_repo_base_dir / bastion_repo_name. The lab writes into the
 # repo Phase 2 built rather than standing up a second one.

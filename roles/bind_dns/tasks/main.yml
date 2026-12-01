@@ -6,6 +6,11 @@
       - bind-utils
     state: present
 
+# Before named.conf: named-checkconf validates the include of the key file.
+- name: set up the dynamic update zone
+  ansible.builtin.include_tasks: dynamic_zone.yml
+  when: bind_dns_dynamic_zone | length > 0
+
 - name: generate named.conf
   ansible.builtin.template:
     src: named.conf.j2
@@ -61,6 +66,14 @@
   register: bind_dns_validate
   changed_when: false
   failed_when: bind_dns_validate.stdout | trim | length == 0
+
+- name: validate the dynamic zone answers
+  ansible.builtin.command:
+    cmd: "dig @{{ bind_dns_listen_ip }} {{ bind_dns_dynamic_zone }} SOA +short"
+  register: bind_dns_dynamic_validate
+  changed_when: false
+  failed_when: bind_dns_dynamic_validate.stdout | trim | length == 0
+  when: bind_dns_dynamic_zone | length > 0
 
 - name: validate wildcard dns resolution
   ansible.builtin.command:

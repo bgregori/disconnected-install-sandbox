@@ -37,6 +37,9 @@ packages:
 {% if exports | length > 0 %}
   - nfs-utils
 {% endif %}
+{% if kvm_lab_vm.fips | default(false) %}
+  - crypto-policies-scripts
+{% endif %}
 {% for pkg in kvm_lab_vm.packages | default([]) %}
   - {{ pkg }}
 {% endfor %}

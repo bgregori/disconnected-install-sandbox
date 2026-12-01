@@ -28,3 +28,23 @@ bind_dns_records:
     ip: "{{ kvm_private_ip }}"
 
 bind_dns_ocp_nodes: "{{ ocp_nodes }}"
+
+# Extra A records in the cluster zone, on top of the ones above -- names for
+# lab targets (playbooks/kvm_lab.yml), for example. Relative to bind_dns_zone:
+#   - {name: rhel-soe-01.lab, ip: 192.168.20.21}
+bind_dns_extra_records: []
+
+# Optional zone that accepts dynamic updates (RFC 2136) signed with a TSIG key,
+# for automation that registers names at run time without touching the zone
+# files Phase 2 renders -- those are rewritten on every run and have
+# allow-update { none; }. Empty (the default) means no such zone.
+#
+# Set it to a subdomain of the cluster zone, e.g. "dyn.{{ cluster_domain }}".
+# The key is HMAC-SHA256 (FIPS-approved), generated on the services host once
+# and never printed; give it to a client by reading the key file there.
+bind_dns_dynamic_zone: ""
+bind_dns_dynamic_key_name: dyn-update
+bind_dns_dynamic_key_file: "/etc/named/{{ bind_dns_dynamic_key_name }}.key"
+# Under /var/named/dynamic, which carries named_cache_t, so named may write the
+# zone's journal (.jnl) next to it under SELinux enforcing.
+bind_dns_dynamic_zone_file: "dynamic/db.{{ bind_dns_dynamic_zone }}"
