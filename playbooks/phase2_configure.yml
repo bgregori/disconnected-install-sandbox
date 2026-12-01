@@ -220,6 +220,18 @@
         group: ec2-user
         mode: "0644"
 
+    # The agent installer runs here (docs/agent-based-install.md) and
+    # validates every host's networkConfig by exec'ing nmstatectl. Without it
+    # `agent create image` stops with "install nmstate package, exec:
+    # nmstatectl: executable file not found" -- and the guide's
+    # agent-config.yaml always has a networkConfig, for the static IPs.
+    # bastion_repo already stages the package; nothing installed it.
+    # Found on sandbox3584.
+    - name: install nmstate for the agent installer
+      ansible.builtin.dnf:
+        name: nmstate
+        state: present
+
 # Step 2.1: Enable FIPS on all hosts (requires reboot)
 - name: enable fips on bastion
   hosts: role_bastion
