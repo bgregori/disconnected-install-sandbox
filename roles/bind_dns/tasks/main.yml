@@ -48,6 +48,13 @@
     state: enabled
   failed_when: false
 
+# Restart now if anything above changed: the checks below query the running
+# named, and a handler left for the end of the play would leave them testing
+# the old zones -- the first run that adds a record or a zone fails here, and
+# a failed host never runs its handlers at all.
+- name: apply pending named restarts before validating
+  ansible.builtin.meta: flush_handlers
+
 - name: validate forward dns resolution
   ansible.builtin.command:
     cmd: "dig @{{ bind_dns_listen_ip }} api.{{ bind_dns_zone }} +short"
