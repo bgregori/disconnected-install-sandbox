@@ -507,8 +507,9 @@
   roles:
     - role: rhel_hardening
       rhel_hardening_enable_fips: false
-      rhel_hardening_firewall_ports:
-        - "{{ bastion_repo_port }}/tcp"
-        - 6443/tcp
-        - 443/tcp
-        - 80/tcp
+      # The Receptor port is added only with enable_aap_mesh_node, which
+      # also opens it in sg-bastion -- to the OpenShift node IPs only, so the
+      # security group, not firewalld, is what narrows the source.
+      rhel_hardening_firewall_ports: >-
+        {{ [bastion_repo_port ~ '/tcp', '6443/tcp', '443/tcp', '80/tcp']
+           + ([aap_mesh_receptor_port ~ '/tcp'] if enable_aap_mesh_node | bool else []) }}

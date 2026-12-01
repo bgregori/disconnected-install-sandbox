@@ -389,6 +389,7 @@ All security groups are **stateful** — return traffic for allowed inbound rule
 | Ingress   | TCP      | 80         | `0.0.0.0/0`              | HAProxy → OCP HTTP redirect       |
 | Ingress   | TCP      | 8080       | `10.0.2.0/24`            | Local yum repo (HTTPS — see §8)   |
 | Ingress   | TCP      | 8443       | `{admin_cidr}`           | Keycloak issuer + admin console, passed through by HAProxy. Not `0.0.0.0/0` — unlike the cluster ports, nothing has to federate to it from anywhere |
+| Ingress   | TCP      | 27199      | OCP node IPs (`/32` each) | AAP Automation Mesh Receptor listener — only with `enable_aap_mesh_node` (§3.7) |
 | Egress    | TCP      | 22         | `10.0.2.0/24`            | SSH to all private subnet hosts   |
 | Egress    | TCP      | 443        | `0.0.0.0/0`              | HTTPS — download content/packages |
 | Egress    | TCP      | 80         | `0.0.0.0/0`              | HTTP — download content/packages  |
@@ -476,6 +477,7 @@ group simply waits for the IPI installer to assign it to the nodes it creates.
 | Egress    | UDP      | 6081          | `sg-ocp-nodes`           | Geneve                            |
 | Egress    | TCP      | 9000–9999     | `sg-ocp-nodes`           | Host services                     |
 | Egress    | TCP      | 22623         | `sg-ocp-nodes`           | Machine Config Server             |
+| Egress    | TCP      | 27199         | `10.0.1.10/32`           | AAP Automation Controller → bastion execution node (Receptor) — only with `enable_aap_mesh_node` (§3.7) |
 
 ### 3.5 sg-kvm-host (KVM Bare Metal Host — Optional)
 
@@ -528,6 +530,28 @@ Created when `enable_kvm_host: true`. The KVM host also gets `sg-ocp-nodes` assi
 ```
 
 ---
+
+### 3.7 Optional: Automation Mesh execution node on the bastion
+
+`enable_aap_mesh_node` (default `false`) opens one path for an Ansible Automation Platform
+Automation Controller running in the air-gapped cluster to hand jobs to an execution node on
+the bastion — the only host with an internet path — for work such as cloud API automation:
+
+| Group | Direction | Port | Peer | Note |
+|---|---|---|---|---|
+| `sg-ocp-nodes` | Egress | TCP `aap_mesh_receptor_port` (27199) | `10.0.1.10/32` | The controller dials out to the node; pods leave SNATed to their node IP |
+| `sg-bastion` | Ingress | TCP 27199 | each OCP node IP `/32` | `cidr_ip`, not the group id: `sg-bastion` is created first, and the node IPs are the narrowest source |
+| bastion firewalld | — | `27199/tcp` | — | Added to the bastion STIG play's port list |
+
+Nothing is added to the private route table and no `0.0.0.0/0` rule appears on any private
+group, so the air gap is unchanged. Both rule sets live in the same rule list as the fixed rules,
+so turning the toggle off purges them on the next Phase 1 run (the firewalld port, like every
+port the STIG play opens, stays open). Receptor itself is installed later by AAP's own install
+bundle; until then nothing listens on the port. `validate.yml` checks both groups against the
+toggle, and the bastion firewalld port when it is on.
+
+Pass the same `-e enable_aap_mesh_node` to Phase 1, Phase 2 and `validate.yml` — like the
+per-value topology overrides, it is not recorded on the instances.
 
 ## 4. Execution Workflow Strategy
 
