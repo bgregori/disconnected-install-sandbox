@@ -169,8 +169,8 @@ kvm_lab_ingress_rule_yaml: |
 
 # The guests' half (tasks/guest.yml) runs from the controller over SSH, with
 # the KVM host as the jump host from the ssh config infra_ssh_config writes.
-kvm_lab_ssh_config_file: "~/.ssh/config.d/disconnected-sandbox"
-kvm_lab_ssh_jump_host: kvm-sandbox
+kvm_lab_ssh_config_file: "{{ sandbox_ssh_config_file }}"
+kvm_lab_ssh_jump_host: "kvm-{{ sandbox_ssh_alias }}"
 
 kvm_lab_dir: /var/lib/libvirt/images/lab
 kvm_lab_os_variant: rhel9.0

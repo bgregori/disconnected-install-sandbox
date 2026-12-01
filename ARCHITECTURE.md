@@ -615,7 +615,10 @@ Step 1.5: infra_route53 role
   └── Uses infra_ec2_bastion_eip set_fact from Step 1.3
 ```
 
-**Generated SSH Config (`~/.ssh/config.d/disconnected-sandbox`):**
+**Generated SSH Config (`~/.ssh/config.d/disconnected-sandbox`):** the `sandbox` in the file name,
+in every `Host` alias and in the known_hosts name is `sandbox_ssh_alias` (default `sandbox`), so
+several sandboxes can coexist on one workstation. `playbooks/ssh_config.yml` regenerates the file
+for an existing sandbox from its bastion Elastic IP.
 
 ```
 Host bastion-sandbox
@@ -940,7 +943,7 @@ Step 2.8.1: keycloak_idp role (services host)
 ansible.cfg:
   [ssh_connection]
   ssh_args = -o ControlMaster=auto -o ControlPersist=60s
-             -o UserKnownHostsFile=~/.ssh/known_hosts.disconnected-sandbox
+             (UserKnownHostsFile comes from ansible_ssh_extra_args, per sandbox)
   pipelining = true
 
   [defaults]
@@ -1086,8 +1089,10 @@ inventory/group_vars/all.yml          # Lowest precedence — global defaults
   ├── ssh_key_name: {{ project_tag }}-key
   ├── ssh_key_path: ~/.ssh/{{ project_tag }}.pem
   ├── sandbox_preserve_ssh_key: true   # teardown keeps the key pair
-  ├── sandbox_known_hosts: ~/.ssh/known_hosts.{{ project_tag }}
-  │                                    # ansible.cfg repeats this path literally
+  ├── sandbox_ssh_alias: sandbox       # ssh aliases bastion-<alias>, ...
+  ├── sandbox_known_hosts: ~/.ssh/known_hosts.disconnected-{{ sandbox_ssh_alias }}
+  ├── sandbox_ssh_config_file: ~/.ssh/config.d/disconnected-{{ sandbox_ssh_alias }}
+  ├── ansible_ssh_extra_args: -o UserKnownHostsFile={{ sandbox_known_hosts }}
   ├── ansible_user: ec2-user
   ├── ansible_ssh_private_key_file: {{ ssh_key_path }}
   │

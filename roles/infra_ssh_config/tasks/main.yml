@@ -94,4 +94,4 @@
     msg:
       - "Bastion EIP: {{ infra_ec2_bastion_eip }}"
       - "SSH config written to: {{ infra_ssh_config_file }}"
-      - "Test: ssh bastion-sandbox hostname"
+      - "Test: ssh bastion-{{ infra_ssh_config_alias }} hostname"

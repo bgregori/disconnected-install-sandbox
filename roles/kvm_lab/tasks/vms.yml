@@ -170,7 +170,7 @@
     fail_msg: >-
       {{ kvm_lab_vm.name }} offers {{ kvm_lab_showmount.stdout_lines }} but should export
       {{ kvm_lab_vm.nfs_exports | map(attribute='path') | list }}. From the workstation:
-      ssh -J kvm-sandbox {{ kvm_lab_ssh_user }}@{{ kvm_lab_vm_ip }} sudo cat /var/log/cloud-init-output.log
+      ssh -J {{ kvm_lab_ssh_jump_host }} {{ kvm_lab_ssh_user }}@{{ kvm_lab_vm_ip }} sudo cat /var/log/cloud-init-output.log
     success_msg: >-
       {{ kvm_lab_vm.name }} ({{ kvm_lab_vm_ip }}) exports
       {{ kvm_lab_vm.nfs_exports | map(attribute='path') | join(', ') }}

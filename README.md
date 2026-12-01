@@ -312,6 +312,19 @@ ssh -F ~/.ssh/config.d/disconnected-sandbox registry-sandbox
 ssh -F ~/.ssh/config.d/disconnected-sandbox kvm-sandbox       # when KVM enabled
 ```
 
+**More than one sandbox on one workstation.** The `-sandbox` suffix, the config file name and
+the sandbox known_hosts all come from `sandbox_ssh_alias` (default `sandbox`). Give each sandbox
+you keep at the same time its own alias, e.g. `-e sandbox_ssh_alias=demo`, then use
+`ssh bastion-demo`, `ssh kvm-demo`, and so on. Without it the second build overwrites the first
+one's ssh config, and the shared private IPs make the shared known_hosts report changed host
+keys. Pass the same alias to every playbook for that sandbox (put it in your `-e @` vars file).
+To regenerate the ssh config of an existing sandbox (new alias, new workstation, or another
+sandbox overwrote it), with that sandbox's AWS credentials:
+
+```bash
+ansible-playbook playbooks/ssh_config.yml -e aws_region=us-east-2 [-e @your-vars.yml]
+```
+
 **Redfish BMC** (from bastion, when KVM enabled):
 ```bash
 # List OCP node VMs
@@ -477,7 +490,7 @@ off between enabling FIPS and its reboot, and then restarted later. Phase 2 and 
 clear the file at the start of every run. To fix a manual `ssh` before then:
 
 ```bash
-rm ~/.ssh/known_hosts.disconnected-sandbox
+rm ~/.ssh/known_hosts.disconnected-sandbox     # known_hosts.disconnected-<sandbox_ssh_alias>
 ```
 
 The file only holds sandbox host keys, never your real ones. The SSH config re-learns each key

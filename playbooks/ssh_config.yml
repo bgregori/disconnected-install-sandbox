@@ -1,0 +1,48 @@
+---
+# Regenerate the workstation's ssh helpers for an existing sandbox, without
+# re-running Phase 1: ~/.ssh/config.d/disconnected-<alias> and the ssh-agent
+# entry. Use it after switching workstations, after another sandbox wrote the
+# same alias, or to adopt a new sandbox_ssh_alias.
+#
+#   ansible-playbook playbooks/ssh_config.yml -e aws_region=us-east-2 \
+#     [-e sandbox_ssh_alias=demo] [-e @<the vars file the sandbox was built with>]
+#
+# Pass the same topology variables the sandbox was built with, or the node
+# aliases will not match its nodes. Read-only against AWS: it only looks up
+# the bastion's Elastic IP by its Project tag.
+- name: Regenerate the workstation ssh config for an existing sandbox
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+
+  pre_tasks:
+    - name: validate required variables
+      ansible.builtin.assert:
+        that:
+          - aws_region is defined and aws_region | length > 0
+          - sandbox_ssh_alias is match('^[a-z0-9][a-z0-9-]*$')
+        fail_msg: "Run with -e aws_region=<region>; sandbox_ssh_alias must be lowercase letters, digits and dashes"
+
+    - name: find the bastion elastic ip
+      amazon.aws.ec2_eip_info:
+        region: "{{ aws_region }}"
+        filters:
+          "tag:Name": "{{ project_tag }}-bastion-eip"
+      register: ssh_config_eip
+
+    - name: require exactly one bastion elastic ip
+      ansible.builtin.assert:
+        that:
+          - ssh_config_eip.addresses | length == 1
+        fail_msg: >-
+          Expected one Elastic IP tagged Name={{ project_tag }}-bastion-eip in
+          {{ aws_region }}, found {{ ssh_config_eip.addresses | length }}. Check
+          the AWS credentials point at the right account.
+
+    - name: use it for the ssh config
+      ansible.builtin.set_fact:
+        infra_ec2_bastion_eip: "{{ ssh_config_eip.addresses[0].public_ip }}"
+
+  roles:
+    - role: infra_ssh_config
