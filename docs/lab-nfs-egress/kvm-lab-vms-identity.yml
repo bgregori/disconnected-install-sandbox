@@ -1,0 +1,28 @@
+---
+# kvm_lab VM list for the clone-identity tests: the NFS target plus an "original"
+# that mounts NFS directly from the outside network with its own address, as the
+# VMware original does from production. The copy VM in OpenShift reaches the same
+# server through the NAT pod.
+#
+#   ansible-playbook playbooks/lab_nfs_egress.yml -i inventory/aws_ec2.yml \
+#     -e sandbox_domain=<domain> -e bastion_repo_registry_auth_file=~/pull-secret.json \
+#     -e @docs/lab-nfs-egress/kvm-lab-vms-identity.yml
+kvm_lab_vms:
+  - name: lab-nfs
+    network: ext
+    ip: 192.168.20.10
+    mac: "52:54:00:1b:00:0a"
+    vcpu: 2
+    memory_mb: 4096
+    disk_gb: 40
+    nfs_exports:
+      - path: /srv/nfs/test
+        clients: 192.168.20.0/24
+        options: rw,sync,no_root_squash
+  - name: orig-app
+    network: ext
+    ip: 192.168.20.30
+    mac: "52:54:00:1b:00:1e"
+    vcpu: 2
+    memory_mb: 2048
+    disk_gb: 20

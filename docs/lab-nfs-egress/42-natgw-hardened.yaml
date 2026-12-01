@@ -1,0 +1,220 @@
+# Hardened NAT pod: no privileged mode. Everything 41-natgw-fixed.yaml proved, plus:
+#
+#   - a dedicated SCC granting only NET_ADMIN (routing, nftables) and NET_RAW (tcpdump),
+#     with no privilege escalation, a read-only root filesystem and every other
+#     capability dropped; the pod is pinned to it with openshift.io/required-scc
+#   - IPv4 forwarding without privilege: the tuning plugin on the OUTSIDE NAD sets
+#     net.ipv4.conf.all.forwarding=1 (34-outside-tuned.yaml), which needs the two
+#     forwarding keys added to the CNI sysctl allowlist (35-cni-sysctl-allowlist.yaml).
+#     The inside OVN NAD cannot carry the tuning plugin: OVN-Kubernetes rejects plugin
+#     chaining. /proc/sys is read-only here, so the script only checks the result.
+#   - firewall and NAT as one native nftables ruleset: forward policy drop with an
+#     allowlist of destinations, optional 1:1 SNAT per copy, MASQUERADE fallback
+#   - a pinned MAC on the copies' gateway interface
+#
+# Runs as uid 0: the capabilities are only effective for root inside the container.
+# Needs these node modules already loaded (it cannot load modules): nf_tables, nft_ct,
+# nft_nat, nft_masq, nft_chain_nat, nft_counter. OpenShift loads them for OVN-Kubernetes.
+apiVersion: security.openshift.io/v1
+kind: SecurityContextConstraints
+metadata:
+  name: natgw-scc
+allowPrivilegedContainer: false
+allowPrivilegeEscalation: false
+allowHostDirVolumePlugin: false
+allowHostIPC: false
+allowHostNetwork: false
+allowHostPID: false
+allowHostPorts: false
+readOnlyRootFilesystem: true
+allowedCapabilities:
+  - NET_ADMIN
+  - NET_RAW
+defaultAddCapabilities: []
+requiredDropCapabilities:
+  - ALL
+runAsUser:
+  type: RunAsAny
+seLinuxContext:
+  type: MustRunAs
+fsGroup:
+  type: RunAsAny
+supplementalGroups:
+  type: RunAsAny
+seccompProfiles:
+  - runtime/default
+volumes:
+  - configMap
+  - emptyDir
+  - projected
+  - downwardAPI
+users: []
+groups: []
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: natgw
+  namespace: copies
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: use-natgw-scc
+  namespace: copies
+rules:
+  - apiGroups: [security.openshift.io]
+    resources: [securitycontextconstraints]
+    resourceNames: [natgw-scc]
+    verbs: [use]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: natgw-use-natgw-scc
+  namespace: copies
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: use-natgw-scc
+subjects:
+  - kind: ServiceAccount
+    name: natgw
+    namespace: copies
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: natgw-hardened-script
+  namespace: copies
+data:
+  natgw.sh: |
+    #!/bin/bash
+    set -euo pipefail
+    INSIDE=eth2;  INSIDE_NET=192.168.10.0/24;  INSIDE_GW=192.168.10.1/24
+    OUTSIDE=eth1; OUTSIDE_NET=192.168.20.0/24; OUTSIDE_GW=192.168.20.1
+    TABLE=100
+    # Destinations the copies may reach, as proto:ip:port. Everything else is dropped.
+    ALLOW="${NATGW_ALLOW:-tcp:192.168.20.10:2049}"
+    # Optional 1:1 source NAT, as copy-ip=outside-ip. Each copy then appears to the
+    # server as its own client -- required for NFSv3, where every copy behind one
+    # shared address is ONE client to statd/NLM. The outside addresses must also be
+    # listed in the outside network's "ips" in the pod annotation. Unmapped copies
+    # fall back to the shared EXTERNALIP.
+    SNAT_MAP="${NATGW_SNAT_MAP:-}"
+
+    # Forwarding comes from the tuning plugin on the outside NAD (all.forwarding=1,
+    # which also covers the OVN inside interface). This pod cannot set it
+    # (/proc/sys is read-only), so only check it.
+    for i in "$INSIDE" "$OUTSIDE"; do
+      [ "$(cat /proc/sys/net/ipv4/conf/$i/forwarding)" = 1 ] \
+        || { echo "FATAL: forwarding is off on $i -- is the tuning plugin on the outside NAD, and the sysctl allowlisted?"; exit 1; }
+    done
+
+    ip -4 addr show dev "$INSIDE" | grep -q "${INSIDE_GW%/*}/" || ip addr add "$INSIDE_GW" dev "$INSIDE"
+
+    # Policy routing: match what arrives from the copies, and keep both connected routes.
+    ip rule del from "$INSIDE_NET" table "$TABLE" 2>/dev/null || true
+    ip rule show | grep -q "iif $INSIDE lookup $TABLE" || ip rule add iif "$INSIDE" table "$TABLE"
+    ip route replace "$INSIDE_NET"  dev "$INSIDE"  table "$TABLE"
+    ip route replace "$OUTSIDE_NET" dev "$OUTSIDE" table "$TABLE"
+    ip route replace default via "$OUTSIDE_GW" dev "$OUTSIDE" table "$TABLE"
+
+    # Firewall and NAT as ONE native nftables ruleset in a table of its own, replaced
+    # atomically on every start (idempotent). Native nft, not iptables: iptables-nft
+    # needs xt_* modules (SNAT needs xt_nat) that this pod cannot load, while the nft_*
+    # modules are already loaded on OpenShift nodes for OVN-Kubernetes.
+    rules=""
+    for a in $ALLOW; do
+      IFS=: read -r proto ip port <<< "$a"
+      rules+="    iifname \"$INSIDE\" oifname \"$OUTSIDE\" ip daddr $ip $proto dport $port ct state new accept"$'\n'
+    done
+    snat=""
+    for m in $SNAT_MAP; do
+      snat+="    oifname \"$OUTSIDE\" ip saddr ${m%=*} snat ip to ${m#*=}"$'\n'
+    done
+    nft -f - <<NFT
+    table inet natgw
+    delete table inet natgw
+    table inet natgw {
+      chain forward {
+        type filter hook forward priority filter; policy drop;
+        ct state established,related accept
+    $rules
+        iifname "$INSIDE" counter drop comment "denied: not on the allowlist"
+      }
+      chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+    $snat
+        oifname "$OUTSIDE" ip saddr $INSIDE_NET counter masquerade
+      }
+    }
+    NFT
+
+    # Self-checks: fail the pod instead of running half-configured.
+    ip route get 192.168.10.50 from "${INSIDE_GW%/*}" | grep -q "dev $INSIDE"
+    ip route get 192.168.20.10 from 192.168.10.50 iif "$INSIDE" | grep -q "dev $OUTSIDE"
+
+    echo "== natgw ready"; ip -br addr; ip -br link show "$INSIDE"; ip rule
+    ip route show table "$TABLE"; nft list table inet natgw
+    exec sleep infinity
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: natgw
+  namespace: copies
+  labels:
+    app: natgw
+  annotations:
+    openshift.io/required-scc: natgw-scc
+    k8s.v1.cni.cncf.io/networks: |
+      [
+        {"name": "inside", "interface": "eth2", "mac": "02:00:00:10:00:01"},
+        {"name": "outside", "interface": "eth1",
+         "ips": ["192.168.20.20/24", "192.168.20.21/24", "192.168.20.22/24"]}
+      ]
+spec:
+  serviceAccountName: natgw
+  securityContext:
+    runAsUser: 0
+    runAsNonRoot: false
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: natgw
+      image: registry.ocp.sandbox3584.opentlc.com:8443/init/natgw:rocky9
+      command: ["/bin/bash", "/scripts/natgw.sh"]
+      env:
+        # NFSv4 needs only 2049/tcp. NFSv3 adds rpcbind, mountd, statd and lockd, which
+        # the server must pin to fixed ports (lab-nfs: /etc/nfs.conf) for this to work.
+        - name: NATGW_ALLOW
+          value: >-
+            tcp:192.168.20.10:2049
+            tcp:192.168.20.10:111 udp:192.168.20.10:111
+            tcp:192.168.20.10:20048 udp:192.168.20.10:20048
+            tcp:192.168.20.10:662 udp:192.168.20.10:662
+            tcp:192.168.20.10:32803 udp:192.168.20.10:32769
+        - name: NATGW_SNAT_MAP
+          value: "192.168.10.50=192.168.20.21 192.168.10.51=192.168.20.22"
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+          add: ["NET_ADMIN", "NET_RAW"]
+      volumeMounts:
+        - name: script
+          mountPath: /scripts
+        - name: run
+          mountPath: /run
+        - name: tmp
+          mountPath: /tmp
+  volumes:
+    - name: script
+      configMap:
+        name: natgw-hardened-script
+    - name: run
+      emptyDir: {}
+    - name: tmp
+      emptyDir: {}

@@ -1,0 +1,29 @@
+# Namespace for the copies and the NAT pod, plus a second one sharing the
+# overlay's netconf name -- the customer runs the same network in several
+# namespaces, which is what forces an all-at-once NAD change.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: copies
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: copies-b
+---
+# Outside leg: Linux bridge CNI on br-ext, static IPAM so the NAT pod can
+# carry a fixed EXTERNALIP from its annotation.
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: outside
+  namespace: copies
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "outside",
+      "type": "bridge",
+      "bridge": "br-ext",
+      "ipam": {"type": "static"}
+    }

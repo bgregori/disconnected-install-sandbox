@@ -1,0 +1,25 @@
+---
+# KVM host half of the lab. Expects stage_bastion.yml to have run on the
+# bastion first: the lab RPMs and the guest image come from the bastion repo.
+
+# update_cache: the bastion rewrote the repo metadata moments ago, and a cached
+# copy from Phase 2 does not list the packages it just staged.
+- name: install lab tooling on the kvm host
+  ansible.builtin.dnf:
+    name: "{{ kvm_lab_bastion_packages }}"
+    state: present
+    update_cache: true
+
+- name: build the lab networks
+  ansible.builtin.include_tasks: network.yml
+
+- name: attach lab nics to the ocp nodes
+  ansible.builtin.include_tasks: ocp_nics.yml
+  when: kvm_lab_ocp_node_networks | length > 0
+
+- name: build the lab vms
+  ansible.builtin.include_tasks: vms.yml
+  loop: "{{ kvm_lab_vms }}"
+  loop_control:
+    loop_var: kvm_lab_vm
+    label: "{{ kvm_lab_vm.name }}"

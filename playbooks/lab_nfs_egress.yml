@@ -1,0 +1,60 @@
+---
+# Lab: NAT pod egress to external NFS
+#
+# Optional, and not part of site.yml. Builds a network next to the cluster
+# that exists only inside the KVM host, plus a target VM on it, for
+# reproducing customer egress designs -- here, VMs on an isolated OVN layer2
+# overlay reaching external NFS through a NAT pod whose outside leg is a
+# Linux bridge NAD:
+#
+#   br-lab-ext 192.168.20.0/24 (KVM host .1 is the gateway)
+#     |- ocp-master-0, extra NIC -> nmstate bridge -> Linux bridge NAD -> NAT pod eth1
+#     |- lab-nfs 192.168.20.10, NFS server
+#
+# The network and VMs are data in roles/kvm_lab/defaults/main.yml; override
+# kvm_lab_networks / kvm_lab_vms for a different layout.
+#
+# Run after Phase 2. Best run BEFORE booting the agent ISO, so the node comes
+# up with its lab NIC already attached; afterwards also works, at the cost of a
+# node power cycle (single-node: a full outage). See docs/lab-nfs-egress.md.
+#
+#   ansible-playbook playbooks/lab_nfs_egress.yml -i inventory/aws_ec2.yml \
+#     -e sandbox_domain=example.com \
+#     -e bastion_repo_registry_auth_file=~/pull-secret.json
+
+- name: check topology against the built environment
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: check topology against the built environment
+      ansible.builtin.include_tasks: topology_check.yml
+
+    - name: assert the kvm host is running
+      ansible.builtin.assert:
+        that:
+          - groups['role_kvm'] | default([]) | length > 0
+          - groups['role_bastion'] | default([]) | length > 0
+        fail_msg: >-
+          The lab lives on the KVM host and is staged through the bastion, and the
+          inventory has {{ groups['role_kvm'] | default([]) | length }} KVM host(s) and
+          {{ groups['role_bastion'] | default([]) | length }} bastion(s) running.
+          Build the sandbox with enable_kvm_host=true and start any stopped instances.
+
+- name: stage lab packages and the guest image on the bastion
+  hosts: role_bastion
+  gather_facts: false
+  become: true
+  tasks:
+    - name: stage lab packages and the guest image
+      ansible.builtin.include_role:
+        name: kvm_lab
+        tasks_from: stage_bastion.yml
+
+- name: build the lab networks and vms on the kvm host
+  hosts: role_kvm
+  gather_facts: true
+  become: true
+  roles:
+    - role: kvm_lab

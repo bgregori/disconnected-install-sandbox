@@ -75,6 +75,7 @@ Read in this order the first time through:
 |---|---|---|
 | 1 | **This page** | Getting oriented and standing the environment up. |
 | 2 | [Agent-Based Installer: ISO generation and VM boot](agent-based-install.md) | The sandbox is up and validated, your mirror registry is populated, and you're ready to install OpenShift onto the VMs. |
+| 3 | [Lab: NAT pod egress to external NFS](lab-nfs-egress.md) | Optional. You need an outside network and an NFS target next to the cluster to reproduce a VM egress design. Build it before booting the agent ISO. |
 
 Three more references live in the repository rather than on this site, because they
 track the code closely:

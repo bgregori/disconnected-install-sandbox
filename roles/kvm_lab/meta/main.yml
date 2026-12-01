@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  author: bgregori
+  license: GPL-3.0-or-later
+  role_name: kvm_lab
+  description: Lab networks and target VMs inside the KVM host, for reproducing customer network layouts
+  min_ansible_version: "2.15"
+  platforms:
+    - name: EL
+      versions:
+        - "9"
+dependencies: []

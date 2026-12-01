@@ -1,0 +1,61 @@
+# The "copy": a RHEL 9 VM whose only NIC is on the isolated inside overlay,
+# static 192.168.10.50 with the NAT pod as its gateway. containerDisk from the
+# mirror, so there is no CDI import to make work first.
+#
+# Two tokens to substitute before applying: SSH_PUBLIC_KEY (the sandbox key's
+# .pub) and CONSOLE_PASSWORD (a throwaway serial-console password for cloud-user;
+# vmrun.sh reads the same value from LAB_CONSOLE_PASSWORD). For example:
+#   sed -e "s|SSH_PUBLIC_KEY|$(cat ~/.ssh/disconnected-sandbox.pem.pub)|" \
+#       -e "s|CONSOLE_PASSWORD|$LAB_CONSOLE_PASSWORD|" <this file> | oc apply -f -
+apiVersion: kubevirt.io/v1
+kind: VirtualMachine
+metadata:
+  name: copy-vm
+  namespace: copies
+spec:
+  runStrategy: Always
+  template:
+    spec:
+      domain:
+        cpu:
+          cores: 2
+        memory:
+          guest: 4Gi
+        devices:
+          disks:
+            - name: rootdisk
+              disk: {bus: virtio}
+            - name: cloudinit
+              disk: {bus: virtio}
+          interfaces:
+            - name: inside
+              bridge: {}
+              macAddress: "02:00:00:10:00:50"
+      networks:
+        - name: inside
+          multus:
+            networkName: inside
+      volumes:
+        - name: rootdisk
+          containerDisk:
+            image: registry.redhat.io/rhel9/rhel-guest-image:latest
+        - name: cloudinit
+          cloudInitNoCloud:
+            networkData: |
+              version: 2
+              ethernets:
+                eth0:
+                  match: {macaddress: "02:00:00:10:00:50"}
+                  set-name: eth0
+                  addresses: [192.168.10.50/24]
+                  routes:
+                    - to: 0.0.0.0/0
+                      via: 192.168.10.1
+            userData: |
+              #cloud-config
+              user: cloud-user
+              ssh_authorized_keys:
+                - SSH_PUBLIC_KEY
+              chpasswd:
+                expire: false
+              password: CONSOLE_PASSWORD

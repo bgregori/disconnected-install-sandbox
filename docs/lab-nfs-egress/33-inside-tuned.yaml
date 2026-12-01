@@ -1,0 +1,54 @@
+# DOES NOT WORK -- kept as a record. OVN-Kubernetes 4.22 rejects a plugin list on its
+# NAD: "error parsing Network Attachment Definition copies/inside: CNI plugin chaining
+# is not supported" (event InvalidConfig), and pods on the network then never start.
+# Forwarding is set from the outside NAD instead: 34-outside-tuned.yaml.
+#
+# Inside overlay, no subnets, as a plugin list: OVN-K layer2 first, then the tuning
+# plugin turning on IPv4 forwarding for this interface only, so the NAT pod never has
+# to write /proc/sys (read-only in an unprivileged pod). Same netconf name in every
+# namespace -- they must stay identical.
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: inside
+  namespace: copies
+spec:
+  config: |
+    {
+      "cniVersion": "0.4.0",
+      "name": "copies-net",
+      "plugins": [
+        {
+          "type": "ovn-k8s-cni-overlay",
+          "topology": "layer2",
+          "netAttachDefName": "copies/inside"
+        },
+        {
+          "type": "tuning",
+          "sysctl": {"net.ipv4.conf.IFNAME.forwarding": "1"}
+        }
+      ]
+    }
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: inside
+  namespace: copies-b
+spec:
+  config: |
+    {
+      "cniVersion": "0.4.0",
+      "name": "copies-net",
+      "plugins": [
+        {
+          "type": "ovn-k8s-cni-overlay",
+          "topology": "layer2",
+          "netAttachDefName": "copies-b/inside"
+        },
+        {
+          "type": "tuning",
+          "sysctl": {"net.ipv4.conf.IFNAME.forwarding": "1"}
+        }
+      ]
+    }
