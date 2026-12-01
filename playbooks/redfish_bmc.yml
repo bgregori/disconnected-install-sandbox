@@ -1,0 +1,12 @@
+---
+# Re-apply the Redfish BMC role on its own -- after changing redfish_auth or
+# redfish_bmc settings on a built sandbox -- without re-running Phase 2.
+#
+#   ansible-playbook playbooks/redfish_bmc.yml -i inventory/aws_ec2.yml \
+#     -e sandbox_domain=example.com -e redfish_auth=true
+- name: configure redfish bmc
+  hosts: role_kvm
+  gather_facts: false
+  become: true
+  roles:
+    - role: redfish_bmc
