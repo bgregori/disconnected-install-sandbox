@@ -16,6 +16,10 @@
 # optional:
 #   pki_issue_owner/group  default root:root
 #   pki_issue_key_mode     default 0600
+#   pki_issue_key_usage    default [digitalSignature, keyEncipherment]
+#   pki_issue_extended_key_usage
+#                          default [serverAuth]; e.g. [clientAuth] for a
+#                          client certificate (a WinRM certificate login)
 #
 # The private key is generated on the target host and never leaves it. Only
 # the CSR travels to the controller to be signed, and only the certificate
@@ -68,11 +72,8 @@
     privatekey_path: "{{ pki_issue_dir }}/{{ pki_issue_name }}.key"
     common_name: "{{ pki_issue_common_name }}"
     subject_alt_name: "{{ pki_issue_sans }}"
-    key_usage:
-      - digitalSignature
-      - keyEncipherment
-    extended_key_usage:
-      - serverAuth
+    key_usage: "{{ pki_issue_key_usage | default(['digitalSignature', 'keyEncipherment']) }}"
+    extended_key_usage: "{{ pki_issue_extended_key_usage | default(['serverAuth']) }}"
     owner: "{{ pki_issue_owner | default('root') }}"
     group: "{{ pki_issue_group | default('root') }}"
     mode: "0644"
