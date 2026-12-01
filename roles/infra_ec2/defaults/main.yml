@@ -13,6 +13,8 @@ infra_ec2_kvm_instance_type: "{{ kvm_instance_type }}"
 infra_ec2_kvm_ip: "{{ kvm_private_ip }}"
 infra_ec2_kvm_root_volume_size: "{{ kvm_root_volume_size }}"
 infra_ec2_kvm_data_volume_size: "{{ kvm_data_volume_size }}"
+infra_ec2_kvm_data_volume_iops: "{{ kvm_data_volume_iops }}"
+infra_ec2_kvm_data_volume_throughput: "{{ kvm_data_volume_throughput }}"
 infra_ec2_kvm_secondary_ips: "{{ (ocp_node_ips + [api_vip, ingress_vip]) | unique }}"
 # Written to the KVM instance as its ocp_topology tag, so later runs that omit
 # -e ocp_topology can discover it (see ocp_topology_built in group_vars/all.yml).

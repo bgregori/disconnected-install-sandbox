@@ -524,6 +524,154 @@
         timeout: 15
         state: started
 
+# Security groups and volumes as AWS reports them, not as the playbooks meant
+# them. Phase 1 asserts the ocp-nodes egress once, when it applies it; this
+# re-checks it on every validate, along with the optional mesh rules and the
+# KVM data volume performance.
+- name: validate aws security groups and kvm data volume
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars:
+    validate_aws_region: "{{ aws_region | default(lookup('ansible.builtin.env', 'AWS_REGION') or 'us-east-2') }}"
+
+  tasks:
+    - name: read the sandbox security groups
+      amazon.aws.ec2_security_group_info:
+        region: "{{ validate_aws_region }}"
+        filters:
+          group-name:
+            - "{{ project_tag }}-bastion"
+            - "{{ project_tag }}-ocp-nodes"
+          "tag:Project": "{{ project_tag }}"
+      register: validate_sg_info
+
+    - name: index the security groups by name
+      ansible.builtin.set_fact:
+        validate_sg_bastion: >-
+          {{ validate_sg_info.security_groups
+             | selectattr('group_name', 'equalto', project_tag ~ '-bastion') | first }}
+        validate_sg_ocp_nodes: >-
+          {{ validate_sg_info.security_groups
+             | selectattr('group_name', 'equalto', project_tag ~ '-ocp-nodes') | first }}
+
+    - name: assert ocp nodes egress has no internet route
+      ansible.builtin.assert:
+        that:
+          - >-
+            validate_sg_ocp_nodes.ip_permissions_egress
+            | selectattr('ip_ranges', 'defined') | map(attribute='ip_ranges') | flatten
+            | selectattr('cidr_ip', 'equalto', '0.0.0.0/0') | list | length == 0
+        fail_msg: "FATAL: {{ project_tag }}-ocp-nodes has 0.0.0.0/0 egress - air-gap violated"
+        success_msg: "{{ project_tag }}-ocp-nodes: no internet egress"
+
+    # The rule set each group must have for the mesh port: the node /32s on
+    # the bastion side, the bastion /32 on the cluster side -- or nothing at
+    # all when enable_aap_mesh_node is off.
+    - name: collect the automation mesh rules
+      ansible.builtin.set_fact:
+        validate_mesh_bastion_sources: >-
+          {{ validate_sg_bastion.ip_permissions
+             | selectattr('from_port', 'defined')
+             | selectattr('from_port', 'equalto', aap_mesh_receptor_port | int)
+             | selectattr('ip_ranges', 'defined') | map(attribute='ip_ranges') | flatten
+             | map(attribute='cidr_ip') | sort }}
+        validate_mesh_ocp_destinations: >-
+          {{ validate_sg_ocp_nodes.ip_permissions_egress
+             | selectattr('from_port', 'defined')
+             | selectattr('from_port', 'equalto', aap_mesh_receptor_port | int)
+             | selectattr('ip_ranges', 'defined') | map(attribute='ip_ranges') | flatten
+             | map(attribute='cidr_ip') | sort }}
+        validate_mesh_expected_sources: "{{ ocp_node_ips | map('regex_replace', '$', '/32') | sort }}"
+        validate_mesh_want_sources: >-
+          {{ (ocp_node_ips | map('regex_replace', '$', '/32') | sort)
+             if enable_aap_mesh_node | bool else [] }}
+        validate_mesh_want_destinations: >-
+          {{ [bastion_private_ip ~ '/32'] if enable_aap_mesh_node | bool else [] }}
+
+    - name: assert the automation mesh path matches enable_aap_mesh_node
+      ansible.builtin.assert:
+        that:
+          - validate_mesh_bastion_sources == validate_mesh_want_sources
+          - validate_mesh_ocp_destinations == validate_mesh_want_destinations
+        fail_msg: >-
+          Automation Mesh port {{ aap_mesh_receptor_port }}: enable_aap_mesh_node is
+          {{ enable_aap_mesh_node | bool }}, but sg-bastion allows it from
+          {{ validate_mesh_bastion_sources }} (want {{ validate_mesh_want_sources }}) and
+          sg-ocp-nodes allows it to {{ validate_mesh_ocp_destinations }}
+          (want {{ validate_mesh_want_destinations }}).
+          Re-run Phase 1 with the same -e enable_aap_mesh_node.
+        success_msg: >-
+          {{ ('Automation Mesh path open: ' ~ validate_mesh_expected_sources | join(', ')
+              ~ ' -> ' ~ bastion_private_ip ~ ':' ~ aap_mesh_receptor_port)
+             if enable_aap_mesh_node | bool else 'Automation Mesh path closed (disabled)' }}
+
+    - name: read the kvm host instance
+      amazon.aws.ec2_instance_info:
+        region: "{{ validate_aws_region }}"
+        filters:
+          "tag:Project": "{{ project_tag }}"
+          "tag:sandbox_role": kvm
+          instance-state-name: running
+      register: validate_kvm_instance
+      when: enable_kvm_host | bool
+
+    - name: read the kvm data volume
+      amazon.aws.ec2_vol_info:
+        region: "{{ validate_aws_region }}"
+        filters:
+          volume-id: >-
+            {{ (validate_kvm_instance.instances[0].block_device_mappings
+                | selectattr('device_name', 'equalto', '/dev/sdf') | first).ebs.volume_id }}
+      register: validate_kvm_volume
+      when:
+        - enable_kvm_host | bool
+        - validate_kvm_instance.instances | length > 0
+
+    # A volume modification is applied online and reports optimizing for a
+    # while; iops/throughput already show the target values during it.
+    - name: assert the kvm data volume performance
+      ansible.builtin.assert:
+        that:
+          - validate_kvm_volume.volumes[0].iops | int >= kvm_data_volume_iops | int
+          - validate_kvm_volume.volumes[0].throughput | int >= kvm_data_volume_throughput | int
+        fail_msg: >-
+          KVM data volume {{ validate_kvm_volume.volumes[0].id }} runs at
+          {{ validate_kvm_volume.volumes[0].iops }} IOPS /
+          {{ validate_kvm_volume.volumes[0].throughput }} MiB/s; expected at least
+          {{ kvm_data_volume_iops }} / {{ kvm_data_volume_throughput }}. Every OCP node disk,
+          etcd included, is on this volume. Re-run Phase 1 to apply it online.
+        success_msg: >-
+          KVM data volume: {{ validate_kvm_volume.volumes[0].iops }} IOPS /
+          {{ validate_kvm_volume.volumes[0].throughput }} MiB/s
+      when: validate_kvm_volume.volumes is defined
+
+- name: validate the automation mesh port on the bastion
+  hosts: role_bastion
+  gather_facts: false
+
+  tasks:
+    # Only the firewall: receptor itself is installed later by AAP's install
+    # bundle, so nothing listens on the port until the cluster exists.
+    - name: query the receptor port in firewalld
+      ansible.builtin.command:
+        cmd: "firewall-cmd --query-port={{ aap_mesh_receptor_port }}/tcp"
+      register: validate_mesh_firewalld
+      changed_when: false
+      failed_when: false
+      when: enable_aap_mesh_node | bool
+
+    - name: assert the receptor port is open on the bastion
+      ansible.builtin.assert:
+        that:
+          - validate_mesh_firewalld.rc == 0
+        fail_msg: >-
+          enable_aap_mesh_node is on but firewalld on the bastion does not allow
+          {{ aap_mesh_receptor_port }}/tcp. Phase 2's bastion STIG play opens it.
+        success_msg: "bastion firewalld allows {{ aap_mesh_receptor_port }}/tcp"
+      when: enable_aap_mesh_node | bool
+
 - name: validate route53 records
   hosts: localhost
   connection: local

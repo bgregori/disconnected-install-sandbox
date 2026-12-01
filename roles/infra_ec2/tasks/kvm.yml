@@ -23,6 +23,8 @@
         ebs:
           volume_size: "{{ infra_ec2_kvm_data_volume_size }}"
           volume_type: gp3
+          iops: "{{ infra_ec2_kvm_data_volume_iops }}"
+          throughput: "{{ infra_ec2_kvm_data_volume_throughput }}"
           delete_on_termination: true
     tags:
       Project: "{{ infra_ec2_project_tag }}"
@@ -43,6 +45,27 @@
     instance_ids:
       - "{{ infra_ec2_kvm_result.instances[0].instance_id }}"
   register: infra_ec2_kvm_info
+
+# The launch spec above only applies to a new instance; ec2_instance never
+# revisits the volumes of one that already exists. This brings an existing
+# data volume up to the configured performance too (an online change, no
+# detach or reboot), and is a no-op once it matches. AWS allows one
+# modification per volume every six hours, so a changed value on a recently
+# modified volume fails here rather than silently -- rerun later.
+- name: set the kvm data volume performance
+  amazon.aws.ec2_vol:
+    id: >-
+      {{ (infra_ec2_kvm_info.instances[0].block_device_mappings
+          | selectattr('device_name', 'equalto', '/dev/sdf') | first).ebs.volume_id }}
+    region: "{{ infra_ec2_region }}"
+    # zone, not instance: ec2_vol needs one of the two, and with instance it
+    # also runs its attach logic. This task only modifies the volume.
+    zone: "{{ infra_ec2_kvm_info.instances[0].placement.availability_zone }}"
+    volume_type: gp3
+    iops: "{{ infra_ec2_kvm_data_volume_iops | int }}"
+    throughput: "{{ infra_ec2_kvm_data_volume_throughput | int }}"
+    modify_volume: true
+  register: infra_ec2_kvm_data_volume_result
 
 - name: assign secondary private ips for ocp vms and vips
   amazon.aws.ec2_eni:

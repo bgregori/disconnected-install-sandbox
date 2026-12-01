@@ -303,6 +303,25 @@ keycloak_image_archives:
   - image: "{{ keycloak_postgres_image }}"
     archive: rhbk-postgres.tar
 
+# Ansible Automation Platform: Automation Mesh execution node on the bastion
+#
+# Off by default -- opt in with -e enable_aap_mesh_node=true. When on, the
+# bastion accepts Receptor connections from the OpenShift nodes, and only from
+# them, so an Automation Controller running in the air-gapped cluster can hand
+# jobs to an execution node that has the bastion's internet path (cloud APIs).
+# The private subnet gains no route out: the cluster only opens a connection
+# to the bastion, exactly as it already does for the yum repo.
+#
+# Direction matters. On OpenShift the Automation Controller dials OUT to the
+# execution node's Receptor listener, so the rules are sg-ocp-nodes egress to
+# the bastion and sg-bastion ingress from the node IPs -- never the reverse.
+#
+# This only opens the network path (security groups and the bastion's
+# firewalld). Installing receptor and registering the node is AAP's own
+# install bundle, run against the bastion after the cluster exists.
+enable_aap_mesh_node: false
+aap_mesh_receptor_port: 27199
+
 # KVM host for bare metal simulation (Agent-Based Installer)
 enable_kvm_host: true
 kvm_private_ip: "10.0.2.30"
@@ -325,6 +344,15 @@ host_ssh_wait_timeout: 1800
 kvm_root_volume_size: 200
 # Sized for the selected topology - override with -e kvm_data_volume_size=<gb>
 kvm_data_volume_size: "{{ ocp_topology_spec.data_volume_size }}"
+# Performance of that data volume. Every OCP node disk lives on it, etcd
+# included, and a gp3 volume defaults to 3000 IOPS / 125 MiB/s. One
+# storage-heavy workload (an image scanner re-indexing after a restart)
+# held it at the 125 MiB/s cap, etcd fsyncs went to ~80 ms and the control
+# plane started losing leader elections. 6000 / 500 cleared it, at a few
+# dollars a month over the gp3 baseline. Applied at launch and, through
+# ec2_vol, to a volume that already exists (launcher-demo docs/16 #37).
+kvm_data_volume_iops: 6000
+kvm_data_volume_throughput: 500
 # Host resources held back from the VMs (hypervisor, libvirt, agent ISOs)
 kvm_reserved_vcpu: 8
 kvm_reserved_memory_mb: 16384

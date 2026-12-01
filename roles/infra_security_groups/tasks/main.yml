@@ -13,35 +13,12 @@
     description: "Bastion host + HAProxy ingress"
     vpc_id: "{{ infra_security_groups_vpc_id }}"
     region: "{{ infra_security_groups_region }}"
-    rules:
-      - proto: tcp
-        ports: 22
-        cidr_ip: "{{ infra_security_groups_admin_cidr }}"
-        rule_desc: "SSH from operator workstation"
-      - proto: tcp
-        ports: 443
-        cidr_ip: "0.0.0.0/0"
-        rule_desc: "HAProxy - OCP apps ingress"
-      - proto: tcp
-        ports: 6443
-        cidr_ip: "0.0.0.0/0"
-        rule_desc: "HAProxy - OCP Kubernetes API"
-      - proto: tcp
-        ports: 80
-        cidr_ip: "0.0.0.0/0"
-        rule_desc: "HAProxy - OCP HTTP redirect"
-      - proto: tcp
-        ports: "{{ infra_security_groups_bastion_repo_port }}"
-        cidr_ip: "{{ infra_security_groups_private_subnet_cidr }}"
-        rule_desc: "Local yum repo for air-gapped hosts"
-      # Keycloak admin console and discovery document, passed through by
-      # HAProxy to the services host. admin_cidr rather than 0.0.0.0/0
-      # unlike the OCP ports above: the cluster endpoints have to be open
-      # to whatever federates to them, but the IdP console does not.
-      - proto: tcp
-        ports: "{{ infra_security_groups_keycloak_port }}"
-        cidr_ip: "{{ infra_security_groups_admin_cidr }}"
-        rule_desc: "Keycloak issuer and admin console from operator workstation"
+    # Fixed ingress plus, when enable_aap_mesh_node is on, the Receptor
+    # listener from the OpenShift node IPs (defaults/main.yml). One list so
+    # turning the toggle off purges the rule again on the next run.
+    rules: >-
+      {{ infra_security_groups_bastion_ingress_fixed
+         + infra_security_groups_bastion_mesh_ingress }}
     rules_egress:
       - proto: tcp
         ports: 22
@@ -325,69 +302,11 @@
         ports: 30000-32767
         cidr_ip: "{{ infra_security_groups_private_subnet_cidr }}"
         rule_desc: "NodePort UDP"
-    rules_egress:
-      # Infrastructure services
-      - proto: tcp
-        ports: 53
-        cidr_ip: "{{ infra_security_groups_services_ip }}/32"
-        rule_desc: "DNS to services host"
-      - proto: udp
-        ports: 53
-        cidr_ip: "{{ infra_security_groups_services_ip }}/32"
-        rule_desc: "DNS to services host"
-      - proto: udp
-        ports: 123
-        cidr_ip: "{{ infra_security_groups_services_ip }}/32"
-        rule_desc: "NTP to services host"
-      # OIDC identity provider - the cluster's oauth stack fetches the issuer
-      # discovery document and the JWKS from here on every token validation.
-      - proto: tcp
-        ports: "{{ infra_security_groups_keycloak_port }}"
-        cidr_ip: "{{ infra_security_groups_services_ip }}/32"
-        rule_desc: "Keycloak OIDC issuer on services host"
-      # Registry
-      - proto: tcp
-        ports: 5000
-        cidr_ip: "{{ infra_security_groups_registry_ip }}/32"
-        rule_desc: "Registry HTTP"
-      - proto: tcp
-        ports: 8443
-        cidr_ip: "{{ infra_security_groups_registry_ip }}/32"
-        rule_desc: "Registry HTTPS"
-      # Bastion local yum repo
-      - proto: tcp
-        ports: "{{ infra_security_groups_bastion_repo_port }}"
-        cidr_ip: "{{ infra_security_groups_bastion_ip }}/32"
-        rule_desc: "Bastion local yum repo"
-      # Inter-node (self-referencing)
-      - proto: tcp
-        ports: 2379-2380
-        group_id: "{{ infra_security_groups_ocp_nodes_shell.group_id }}"
-        rule_desc: "etcd"
-      - proto: tcp
-        ports: 6443
-        group_id: "{{ infra_security_groups_ocp_nodes_shell.group_id }}"
-        rule_desc: "Kubernetes API"
-      - proto: tcp
-        ports: 10250
-        group_id: "{{ infra_security_groups_ocp_nodes_shell.group_id }}"
-        rule_desc: "Kubelet"
-      - proto: udp
-        ports: 4789
-        group_id: "{{ infra_security_groups_ocp_nodes_shell.group_id }}"
-        rule_desc: "VXLAN"
-      - proto: udp
-        ports: 6081
-        group_id: "{{ infra_security_groups_ocp_nodes_shell.group_id }}"
-        rule_desc: "Geneve"
-      - proto: tcp
-        ports: 9000-9999
-        group_id: "{{ infra_security_groups_ocp_nodes_shell.group_id }}"
-        rule_desc: "Host services"
-      - proto: tcp
-        ports: 22623
-        group_id: "{{ infra_security_groups_ocp_nodes_shell.group_id }}"
-        rule_desc: "Machine Config Server"
+    # Fixed egress plus, when enable_aap_mesh_node is on, the Automation
+    # Controller's Receptor connection to the bastion (defaults/main.yml).
+    rules_egress: >-
+      {{ infra_security_groups_ocp_nodes_egress_fixed
+         + infra_security_groups_ocp_nodes_mesh_egress }}
     tags:
       Name: "{{ infra_security_groups_project_tag }}-ocp-nodes"
       Project: "{{ infra_security_groups_project_tag }}"
