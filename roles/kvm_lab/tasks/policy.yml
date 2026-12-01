@@ -1,0 +1,64 @@
+---
+# Reconcile one firewalld policy to exactly the rich rules given. Included by
+# network.yml with:
+#   kvm_lab_policy_name         policy name
+#   kvm_lab_policy_ingress_zone zone the traffic arrives from
+#   kvm_lab_policy_egress_zone  zone it leaves to
+#   kvm_lab_policy_masquerade   bool
+#   kvm_lab_policy_rules        list of rich rules, in firewalld's canonical
+#                               form (family, source, destination, port,
+#                               action) so they compare equal to its listing
+#
+# No rules: the policy is deleted. Rules present in firewalld but no longer
+# listed are removed, so taking an entry out of the vars closes the path.
+#
+# firewall-cmd rather than a module: ansible.posix has no policy module. The
+# policy target stays CONTINUE, so anything not matched falls through to the
+# default inter-zone deny.
+- name: reconcile firewalld policy {{ kvm_lab_policy_name }}
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      p={{ kvm_lab_policy_name | quote }}
+      fc() { firewall-cmd --permanent "$@"; }
+      changed=0
+      mapfile -t want <<'RULES'
+      {% for rule in kvm_lab_policy_rules %}
+      {{ rule }}
+      {% endfor %}
+      RULES
+      exists=0
+      fc --get-policies | tr ' ' '\n' | grep -qx "$p" && exists=1
+      if [ {{ kvm_lab_policy_rules | length }} -eq 0 ]; then
+        if [ "$exists" -eq 1 ]; then fc --delete-policy="$p" >/dev/null; changed=1; fi
+        echo "changed=$changed"; exit 0
+      fi
+      if [ "$exists" -eq 0 ]; then fc --new-policy="$p" >/dev/null; changed=1; fi
+      fc --policy "$p" --query-ingress-zone={{ kvm_lab_policy_ingress_zone | quote }} >/dev/null 2>&1 \
+        || { fc --policy "$p" --add-ingress-zone={{ kvm_lab_policy_ingress_zone | quote }} >/dev/null; changed=1; }
+      fc --policy "$p" --query-egress-zone={{ kvm_lab_policy_egress_zone | quote }} >/dev/null 2>&1 \
+        || { fc --policy "$p" --add-egress-zone={{ kvm_lab_policy_egress_zone | quote }} >/dev/null; changed=1; }
+      {% if kvm_lab_policy_masquerade | bool %}
+      fc --policy "$p" --query-masquerade >/dev/null 2>&1 \
+        || { fc --policy "$p" --add-masquerade >/dev/null; changed=1; }
+      {% else %}
+      if fc --policy "$p" --query-masquerade >/dev/null 2>&1; then
+        fc --policy "$p" --remove-masquerade >/dev/null; changed=1
+      fi
+      {% endif %}
+      for r in "${want[@]}"; do
+        [ -n "$r" ] || continue
+        fc --policy "$p" --query-rich-rule="$r" >/dev/null 2>&1 \
+          || { fc --policy "$p" --add-rich-rule="$r" >/dev/null; changed=1; }
+      done
+      while IFS= read -r have; do
+        [ -n "$have" ] || continue
+        keep=0
+        for r in "${want[@]}"; do [ "$r" = "$have" ] && keep=1 && break; done
+        if [ "$keep" -eq 0 ]; then fc --policy "$p" --remove-rich-rule="$have" >/dev/null; changed=1; fi
+      done < <(fc --policy "$p" --list-rich-rules)
+      echo "changed=$changed"
+    executable: /bin/bash
+  register: kvm_lab_policy_result
+  changed_when: "'changed=1' in kvm_lab_policy_result.stdout"
+  notify: reload firewalld

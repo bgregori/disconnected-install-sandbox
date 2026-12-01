@@ -89,50 +89,44 @@
          if kvm_lab_vpc_zone.rc == 0 and kvm_lab_vpc_zone.stdout | trim | length > 0
          else kvm_lab_default_zone.stdout | trim }}
 
-# The policy module does not exist in ansible.posix, so this is firewall-cmd,
-# made idempotent by querying each setting before adding it. The rich rule is
-# the whole allowlist; the policy target stays CONTINUE, so everything else
-# falls through to the default inter-zone deny.
-- name: allow lab vms to reach the bastion repo
-  ansible.builtin.shell:
-    cmd: |
-      set -euo pipefail
-      fc() { firewall-cmd --permanent "$@" >/dev/null 2>&1; }
-      p={{ kvm_lab_repo_policy }}
-      dst='destination address="{{ bastion_private_ip }}/32"'
-      rule="rule family=\"ipv4\" $dst port port=\"{{ bastion_repo_port }}\" protocol=\"tcp\" accept"
-      changed=0
-      if ! firewall-cmd --permanent --get-policies | tr ' ' '\n' | grep -qx "$p"; then
-        fc --new-policy "$p"; changed=1
-      fi
-      fc --policy "$p" --query-ingress-zone {{ kvm_lab_firewall_zone }} \
-        || { fc --policy "$p" --add-ingress-zone {{ kvm_lab_firewall_zone }}; changed=1; }
-      fc --policy "$p" --query-egress-zone {{ kvm_lab_egress_zone }} \
-        || { fc --policy "$p" --add-egress-zone {{ kvm_lab_egress_zone }}; changed=1; }
-      fc --policy "$p" --query-masquerade \
-        || { fc --policy "$p" --add-masquerade; changed=1; }
-      fc --policy "$p" --query-rich-rule="$rule" \
-        || { fc --policy "$p" --add-rich-rule="$rule"; changed=1; }
-      echo "changed=$changed"
-    executable: /bin/bash
-  register: kvm_lab_repo_policy_result
-  changed_when: "'changed=1' in kvm_lab_repo_policy_result.stdout"
-  notify: reload firewalld
-  when: kvm_lab_repo_access | bool
+# One masqueraded policy holds every way out of the lab: the bastion repo
+# (kvm_lab_repo_access) plus kvm_lab_egress_rules. The VPC has no route back
+# to a lab subnet, so without the masquerade the replies would go nowhere.
+- name: reconcile the lab egress policy
+  ansible.builtin.include_tasks: policy.yml
+  vars:
+    kvm_lab_policy_name: "{{ kvm_lab_repo_policy }}"
+    kvm_lab_policy_ingress_zone: "{{ kvm_lab_firewall_zone }}"
+    kvm_lab_policy_egress_zone: "{{ kvm_lab_egress_zone }}"
+    kvm_lab_policy_masquerade: true
+    kvm_lab_policy_rules: >-
+      {{ ((['rule family="ipv4" destination address="' ~ bastion_private_ip ~ '/32" port port="'
+            ~ bastion_repo_port ~ '" protocol="tcp" accept'])
+          if kvm_lab_repo_access | bool else [])
+         + kvm_lab_egress_rule_strings }}
 
-- name: seal the lab off from the bastion repo
-  ansible.builtin.shell:
-    cmd: |
-      set -euo pipefail
-      if firewall-cmd --permanent --get-policies | tr ' ' '\n' | grep -qx {{ kvm_lab_repo_policy }}; then
-        firewall-cmd --permanent --delete-policy={{ kvm_lab_repo_policy }} >/dev/null
-        echo changed=1
-      fi
-    executable: /bin/bash
-  register: kvm_lab_repo_seal
-  changed_when: "'changed=1' in kvm_lab_repo_seal.stdout"
-  notify: reload firewalld
-  when: not kvm_lab_repo_access | bool
+# --- the way in: from the cluster bridge to named lab ports -----------------
 
-- name: apply the repo policy before any vm boots
+- name: find the firewalld zone of the cluster bridge
+  ansible.builtin.command:
+    cmd: "firewall-cmd --get-zone-of-interface={{ kvm_lab_cluster_bridge }}"
+  register: kvm_lab_cluster_zone
+  changed_when: false
+  failed_when: false
+
+# No masquerade: lab replies go to the KVM host, their gateway, which already
+# routes each OCP node /32 into its bridge.
+- name: reconcile the lab ingress policy
+  ansible.builtin.include_tasks: policy.yml
+  vars:
+    kvm_lab_policy_name: "{{ kvm_lab_ingress_policy }}"
+    kvm_lab_policy_ingress_zone: >-
+      {{ kvm_lab_cluster_zone.stdout | trim
+         if kvm_lab_cluster_zone.rc == 0 and kvm_lab_cluster_zone.stdout | trim | length > 0
+         else kvm_lab_default_zone.stdout | trim }}
+    kvm_lab_policy_egress_zone: "{{ kvm_lab_firewall_zone }}"
+    kvm_lab_policy_masquerade: false
+    kvm_lab_policy_rules: "{{ kvm_lab_ingress_rule_strings }}"
+
+- name: apply the lab policies before any vm boots
   ansible.builtin.meta: flush_handlers

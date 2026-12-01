@@ -23,3 +23,10 @@
   loop_control:
     loop_var: kvm_lab_vm
     label: "{{ kvm_lab_vm.name }}"
+
+- name: define the redfish-only guests
+  ansible.builtin.include_tasks: bmc_vms.yml
+  loop: "{{ kvm_lab_bmc_vms }}"
+  loop_control:
+    loop_var: kvm_lab_bmc_vm
+    label: "{{ kvm_lab_bmc_vm.name }}"

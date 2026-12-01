@@ -8,6 +8,20 @@
 # so editing a seed does not reconfigure a VM that already exists -- remove
 # the VM (virsh undefine --remove-all-storage) and rerun to rebuild it.
 
+# Single-NIC entries (network, ip, mac) and multi-NIC ones (nics) become one
+# list here; the gateway NIC is the one marked gateway: true, else the first.
+- name: normalise the vm nics
+  ansible.builtin.set_fact:
+    kvm_lab_vm_nics: >-
+      {{ kvm_lab_vm.nics if kvm_lab_vm.nics is defined
+         else [{'network': kvm_lab_vm.network, 'ip': kvm_lab_vm.ip, 'mac': kvm_lab_vm.mac}] }}
+
+- name: pick the vm's primary address
+  ansible.builtin.set_fact:
+    kvm_lab_vm_ip: >-
+      {{ ((kvm_lab_vm_nics | selectattr('gateway', 'defined') | selectattr('gateway') | list)
+          or kvm_lab_vm_nics) | map(attribute='ip') | first }}
+
 - name: create the lab directories
   ansible.builtin.file:
     path: "{{ item }}"
@@ -56,7 +70,6 @@
     - network-config
   register: kvm_lab_seed_files
   vars:
-    kvm_lab_net: "{{ kvm_lab_networks | selectattr('name', 'equalto', kvm_lab_vm.network) | first }}"
     kvm_lab_ca: "{{ kvm_lab_ca_pem.content | b64decode }}"
     kvm_lab_ssh_public_key: "{{ lookup('ansible.builtin.file', kvm_lab_ssh_public_key_file | expanduser) }}"
 
@@ -114,13 +127,13 @@
       --os-variant {{ kvm_lab_os_variant }}
       --disk path={{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}.qcow2,bus=virtio
       --disk path={{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}-seed.iso,device=cdrom,bus=sata
-      --network bridge={{ kvm_lab_bridge }},model=virtio,mac={{ kvm_lab_vm.mac }}
+      {% for nic in kvm_lab_vm_nics %}
+      --network bridge={{ (kvm_lab_networks | selectattr('name', 'equalto', nic.network) | first).bridge }},model=virtio,mac={{ nic.mac }}
+      {% endfor %}
       --graphics vnc,listen=127.0.0.1
       --serial pty
   changed_when: true
   when: kvm_lab_dominfo.rc != 0
-  vars:
-    kvm_lab_bridge: "{{ (kvm_lab_networks | selectattr('name', 'equalto', kvm_lab_vm.network) | first).bridge }}"
 
 - name: set the vm to autostart
   ansible.builtin.command:
@@ -131,20 +144,20 @@
 # repo, then starts the services. A few minutes on an m5.metal.
 - name: wait for the vm to answer ssh
   ansible.builtin.wait_for:
-    host: "{{ kvm_lab_vm.ip }}"
+    host: "{{ kvm_lab_vm_ip }}"
     port: 22
     timeout: "{{ kvm_lab_vm_wait_timeout }}"
 
 - name: wait for nfs to answer
   ansible.builtin.wait_for:
-    host: "{{ kvm_lab_vm.ip }}"
+    host: "{{ kvm_lab_vm_ip }}"
     port: 2049
     timeout: "{{ kvm_lab_vm_wait_timeout }}"
   when: kvm_lab_vm.nfs_exports | default([]) | length > 0
 
 - name: list the exports the vm offers
   ansible.builtin.command:
-    cmd: "showmount --no-headers -e {{ kvm_lab_vm.ip }}"
+    cmd: "showmount --no-headers -e {{ kvm_lab_vm_ip }}"
   register: kvm_lab_showmount
   changed_when: false
   when: kvm_lab_vm.nfs_exports | default([]) | length > 0
@@ -157,8 +170,8 @@
     fail_msg: >-
       {{ kvm_lab_vm.name }} offers {{ kvm_lab_showmount.stdout_lines }} but should export
       {{ kvm_lab_vm.nfs_exports | map(attribute='path') | list }}. From the workstation:
-      ssh -J kvm-sandbox {{ kvm_lab_ssh_user }}@{{ kvm_lab_vm.ip }} sudo cat /var/log/cloud-init-output.log
+      ssh -J kvm-sandbox {{ kvm_lab_ssh_user }}@{{ kvm_lab_vm_ip }} sudo cat /var/log/cloud-init-output.log
     success_msg: >-
-      {{ kvm_lab_vm.name }} ({{ kvm_lab_vm.ip }}) exports
+      {{ kvm_lab_vm.name }} ({{ kvm_lab_vm_ip }}) exports
       {{ kvm_lab_vm.nfs_exports | map(attribute='path') | join(', ') }}
   when: kvm_lab_vm.nfs_exports | default([]) | length > 0

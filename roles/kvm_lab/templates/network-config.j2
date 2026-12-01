@@ -1,10 +1,21 @@
 version: 2
 ethernets:
-  lab0:
+{% set gw_nics = kvm_lab_vm_nics | selectattr('gateway', 'defined') | selectattr('gateway') | list %}
+{% set gw_mac = (gw_nics or kvm_lab_vm_nics)[0].mac %}
+{% for nic in kvm_lab_vm_nics %}
+{% set net = kvm_lab_networks | selectattr('name', 'equalto', nic.network) | first %}
+  lab{{ loop.index0 }}:
     match:
-      macaddress: "{{ kvm_lab_vm.mac }}"
+      macaddress: "{{ nic.mac }}"
     addresses:
-      - {{ kvm_lab_vm.ip }}/{{ kvm_lab_net.cidr | ansible.utils.ipaddr('prefix') }}
+      - {{ nic.ip }}/{{ net.cidr | ansible.utils.ipaddr('prefix') }}
+{% if nic.mac == gw_mac %}
     routes:
       - to: 0.0.0.0/0
-        via: {{ kvm_lab_net.gateway }}
+        via: {{ net.gateway }}
+{% if net.dns | default([]) | length > 0 %}
+    nameservers:
+      addresses: {{ net.dns | to_json }}
+{% endif %}
+{% endif %}
+{% endfor %}

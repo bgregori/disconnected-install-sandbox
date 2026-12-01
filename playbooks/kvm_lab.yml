@@ -1,0 +1,110 @@
+---
+# Lab targets inside the KVM host (roles/kvm_lab), built from your own
+# variables -- networks, VMs, Redfish-only guests, the firewalld paths in and
+# out, and the DNS names that go with them.
+#
+# Optional and not part of site.yml. Run after Phase 2, as often as you like:
+# every step converges. playbooks/lab_nfs_egress.yml is the same build with the
+# role's defaults (the NFS egress lab).
+#
+#   ansible-playbook playbooks/kvm_lab.yml -i inventory/aws_ec2.yml \
+#     -e sandbox_domain=example.com \
+#     -e bastion_repo_registry_auth_file=~/pull-secret.json \
+#     -e @<your lab vars>.yml
+#
+# Pass the same vars file to Phase 2 and validate.yml as well, so bind_dns
+# keeps the lab records and validate.yml checks the lab.
+
+- name: check topology against the built environment
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: check topology against the built environment
+      ansible.builtin.include_tasks: topology_check.yml
+
+    - name: assert the kvm host and bastion are running
+      ansible.builtin.assert:
+        that:
+          - groups['role_kvm'] | default([]) | length > 0
+          - groups['role_bastion'] | default([]) | length > 0
+        fail_msg: >-
+          The lab lives on the KVM host and is staged through the bastion, and the
+          inventory has {{ groups['role_kvm'] | default([]) | length }} KVM host(s) and
+          {{ groups['role_bastion'] | default([]) | length }} bastion(s) running.
+          Build the sandbox with enable_kvm_host=true and start any stopped instances.
+
+- name: stage lab packages and the guest image on the bastion
+  hosts: role_bastion
+  gather_facts: false
+  become: true
+  tasks:
+    - name: stage lab packages and the guest image
+      ansible.builtin.include_role:
+        name: kvm_lab
+        tasks_from: stage_bastion.yml
+
+- name: build the lab networks and vms on the kvm host
+  hosts: role_kvm
+  gather_facts: true
+  become: true
+  roles:
+    - role: kvm_lab
+
+# Only when the vars name lab records or a dynamic zone: bind_dns renders the
+# whole zone, so this is the same role Phase 2 runs, not a separate writer.
+- name: publish the lab names in dns
+  hosts: role_services
+  gather_facts: true
+  become: true
+  tasks:
+    - name: render the zones with the lab records
+      ansible.builtin.include_role:
+        name: bind_dns
+      when: >-
+        bind_dns_extra_records | default([]) | length > 0
+        or bind_dns_dynamic_zone | default('') | length > 0
+
+# The guests are reached from the controller through the KVM host, using the
+# ssh config infra_ssh_config wrote in Phase 1 (bastion -> KVM host -> VM).
+- name: add the lab vms to the inventory
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  vars_files:
+    - ../roles/kvm_lab/defaults/main.yml
+  tasks:
+    - name: add each lab vm as a host
+      ansible.builtin.add_host:
+        name: "{{ item.name }}"
+        groups: kvm_lab_guests
+        ansible_host: >-
+          {{ (((item.nics | default([{'ip': item.ip}]))
+               | selectattr('gateway', 'defined') | selectattr('gateway') | list)
+              or item.nics | default([{'ip': item.ip}])) | map(attribute='ip') | first }}
+        ansible_user: "{{ kvm_lab_ssh_user }}"
+        ansible_ssh_private_key_file: "{{ ssh_key_path }}"
+        ansible_ssh_common_args: >-
+          -F {{ kvm_lab_ssh_config_file | expanduser }}
+          -o ProxyJump={{ kvm_lab_ssh_jump_host }}
+          -o StrictHostKeyChecking=no
+        kvm_lab_guest_fips: "{{ item.fips | default(false) }}"
+      loop: "{{ kvm_lab_vms }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+- name: finish the lab vms from the inside
+  hosts: kvm_lab_guests
+  gather_facts: false
+  become: true
+  tasks:
+    - name: wait for ssh through the kvm host
+      ansible.builtin.wait_for_connection:
+        timeout: 900
+
+    - name: run the guest half of the lab
+      ansible.builtin.include_role:
+        name: kvm_lab
+        tasks_from: guest.yml

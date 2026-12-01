@@ -1,0 +1,51 @@
+---
+# Define one Redfish-only guest (kvm_lab_bmc_vm): a blank disk, a CD-ROM for
+# virtual media and a NIC, defined but never started or set to autostart.
+# Power, boot order and media are for whoever drives it over Redfish.
+#
+# The same domain layout as kvm_host's OCP node VMs, which sushy-emulator
+# already drives (q35, disk then cdrom boot order, SATA cdrom for its virtual
+# media), so anything that works against a node works here.
+- name: create the lab directory
+  ansible.builtin.file:
+    path: "{{ kvm_lab_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: create the blank disk for {{ kvm_lab_bmc_vm.name }}
+  ansible.builtin.command:
+    cmd: >-
+      qemu-img create -f qcow2
+      {{ kvm_lab_dir }}/{{ kvm_lab_bmc_vm.name }}.qcow2 {{ kvm_lab_bmc_vm.disk_gb }}G
+    creates: "{{ kvm_lab_dir }}/{{ kvm_lab_bmc_vm.name }}.qcow2"
+
+- name: label the disk for libvirt
+  ansible.builtin.command:
+    cmd: "restorecon -v {{ kvm_lab_dir }}/{{ kvm_lab_bmc_vm.name }}.qcow2"
+  register: kvm_lab_bmc_restorecon
+  changed_when: "'Relabeled' in kvm_lab_bmc_restorecon.stdout"
+
+- name: render the domain definition for {{ kvm_lab_bmc_vm.name }}
+  ansible.builtin.template:
+    src: bmc-domain.xml.j2
+    dest: "{{ kvm_lab_dir }}/{{ kvm_lab_bmc_vm.name }}.xml"
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: check whether the domain is defined for {{ kvm_lab_bmc_vm.name }}
+  ansible.builtin.command:
+    cmd: "virsh dominfo {{ kvm_lab_bmc_vm.name }}"
+  register: kvm_lab_bmc_dominfo
+  changed_when: false
+  failed_when: false
+
+# Define once. A domain that already exists is left alone: a Redfish client
+# may have changed its boot order or inserted media, and that is its state now.
+- name: define {{ kvm_lab_bmc_vm.name }}
+  ansible.builtin.command:
+    cmd: "virsh define {{ kvm_lab_dir }}/{{ kvm_lab_bmc_vm.name }}.xml"
+  changed_when: true
+  when: kvm_lab_bmc_dominfo.rc != 0
