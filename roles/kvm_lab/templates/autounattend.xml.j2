@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="utf-8"?>
+{#- Answer file for an unattended Windows install from the vendor ISO
+    (roles/kvm_lab/tasks/windows.yml). BIOS boot on one SATA disk. The
+    passwords are on the seed CD only until WinRM answers; windows.yml then
+    ejects and deletes it. -#}
+{% set wcm = 'xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"' %}
+{% set comp = 'processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS"' %}
+{% set mac_id = kvm_lab_vm.mac | upper | replace(':', '-') %}
+<unattend xmlns="urn:schemas-microsoft-com:unattend">
+  <settings pass="windowsPE">
+    <component name="Microsoft-Windows-International-Core-WinPE" {{ comp }} {{ wcm }}>
+      <SetupUILanguage>
+        <UILanguage>en-US</UILanguage>
+      </SetupUILanguage>
+      <InputLocale>en-US</InputLocale>
+      <SystemLocale>en-US</SystemLocale>
+      <UILanguage>en-US</UILanguage>
+      <UserLocale>en-US</UserLocale>
+    </component>
+    <component name="Microsoft-Windows-Setup" {{ comp }} {{ wcm }}>
+      <DiskConfiguration>
+        <Disk wcm:action="add">
+          <DiskID>0</DiskID>
+          <WillWipeDisk>true</WillWipeDisk>
+          <CreatePartitions>
+            <CreatePartition wcm:action="add">
+              <Order>1</Order>
+              <Type>Primary</Type>
+              <Extend>true</Extend>
+            </CreatePartition>
+          </CreatePartitions>
+          <ModifyPartitions>
+            <ModifyPartition wcm:action="add">
+              <Order>1</Order>
+              <PartitionID>1</PartitionID>
+              <Format>NTFS</Format>
+              <Label>Windows</Label>
+              <Letter>C</Letter>
+              <Active>true</Active>
+            </ModifyPartition>
+          </ModifyPartitions>
+        </Disk>
+      </DiskConfiguration>
+      <ImageInstall>
+        <OSImage>
+          <InstallFrom>
+            <MetaData wcm:action="add">
+              <Key>/IMAGE/INDEX</Key>
+              <Value>{{ kvm_lab_vm.windows.image_index | default(2) }}</Value>
+            </MetaData>
+          </InstallFrom>
+          <InstallTo>
+            <DiskID>0</DiskID>
+            <PartitionID>1</PartitionID>
+          </InstallTo>
+        </OSImage>
+      </ImageInstall>
+      <UserData>
+        <AcceptEula>true</AcceptEula>
+        <FullName>sandbox</FullName>
+        <Organization>sandbox</Organization>
+      </UserData>
+    </component>
+  </settings>
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" {{ comp }} {{ wcm }}>
+      <ComputerName>{{ kvm_lab_vm.name }}</ComputerName>
+      <TimeZone>UTC</TimeZone>
+    </component>
+    <component name="Microsoft-Windows-TCPIP" {{ comp }} {{ wcm }}>
+      <Interfaces>
+        <Interface wcm:action="add">
+          <Identifier>{{ mac_id }}</Identifier>
+          <Ipv4Settings>
+            <DhcpEnabled>false</DhcpEnabled>
+          </Ipv4Settings>
+          <Ipv6Settings>
+            <DhcpEnabled>false</DhcpEnabled>
+          </Ipv6Settings>
+          <UnicastIpAddresses>
+            <IpAddress wcm:action="add" wcm:keyValue="1">{{ kvm_lab_vm.ip }}/{{ kvm_lab_win_net.cidr | ansible.utils.ipaddr('prefix') }}</IpAddress>
+          </UnicastIpAddresses>
+          <Routes>
+            <Route wcm:action="add">
+              <Identifier>0</Identifier>
+              <Prefix>0.0.0.0/0</Prefix>
+              <NextHopAddress>{{ kvm_lab_win_net.gateway }}</NextHopAddress>
+            </Route>
+          </Routes>
+        </Interface>
+      </Interfaces>
+    </component>
+{% if kvm_lab_win_net.dns | default([]) | length > 0 %}
+    <component name="Microsoft-Windows-DNS-Client" {{ comp }} {{ wcm }}>
+      <Interfaces>
+        <Interface wcm:action="add">
+          <Identifier>{{ mac_id }}</Identifier>
+          <DNSServerSearchOrder>
+{% for server in kvm_lab_win_net.dns %}
+            <IpAddress wcm:action="add" wcm:keyValue="{{ loop.index }}">{{ server }}</IpAddress>
+{% endfor %}
+          </DNSServerSearchOrder>
+        </Interface>
+      </Interfaces>
+    </component>
+{% endif %}
+    <component name="Microsoft-Windows-Deployment" {{ comp }} {{ wcm }}>
+      <RunSynchronous>
+        <!-- FIPS policy before the first logon, so nothing ever runs without it. -->
+        <RunSynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Path>reg.exe add HKLM\System\CurrentControlSet\Control\Lsa\FipsAlgorithmPolicy /v Enabled /t REG_DWORD /d 1 /f</Path>
+        </RunSynchronousCommand>
+        <!-- Remote administration by a local administrator other than the built-in one (WinRM as ansible). -->
+        <RunSynchronousCommand wcm:action="add">
+          <Order>2</Order>
+          <Path>reg.exe add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System /v LocalAccountTokenFilterPolicy /t REG_DWORD /d 1 /f</Path>
+        </RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
+  </settings>
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-Shell-Setup" {{ comp }} {{ wcm }}>
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+        <SkipMachineOOBE>true</SkipMachineOOBE>
+        <SkipUserOOBE>true</SkipUserOOBE>
+      </OOBE>
+      <UserAccounts>
+        <AdministratorPassword>
+          <Value>{{ kvm_lab_win_admin_password }}</Value>
+          <PlainText>true</PlainText>
+        </AdministratorPassword>
+      </UserAccounts>
+      <AutoLogon>
+        <Enabled>true</Enabled>
+        <LogonCount>1</LogonCount>
+        <Username>Administrator</Username>
+        <Password>
+          <Value>{{ kvm_lab_win_admin_password }}</Value>
+          <PlainText>true</PlainText>
+        </Password>
+      </AutoLogon>
+      <FirstLogonCommands>
+        <SynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <Description>Configure WinRM HTTPS and the ansible login from the seed CD</Description>
+          <CommandLine>cmd.exe /c "for %d in (D E F G H I) do if exist %d:\kvm-lab-setup.ps1 powershell.exe -NoProfile -ExecutionPolicy Bypass -File %d:\kvm-lab-setup.ps1"</CommandLine>
+        </SynchronousCommand>
+      </FirstLogonCommands>
+    </component>
+  </settings>
+</unattend>

@@ -69,8 +69,58 @@ kvm_lab_vms:
 #                   playbooks/kvm_lab.yml (tasks/guest.yml); needs a reboot
 #   packages: [...] extra RPMs, staged into the bastion repo automatically
 #
-# A network may set `dns: [<ip>, ...]` as its VMs' resolvers. Those only
-# answer if kvm_lab_egress_rules lets the segment reach them.
+# A network may set `dns: [<ip>, ...]` as its VMs' resolvers, and `ntp:
+# [<ip>, ...]` as Windows guests' time sources. Those only answer if
+# kvm_lab_egress_rules lets the segment reach them.
+
+# --- Windows guests ---------------------------------------------------------
+#
+# A kvm_lab_vms entry with `os: windows` installs Windows from an ISO with an
+# answer file, instead of booting the RHEL guest image:
+#
+#   - name: win2022            # also the computer name: 15 characters at most
+#     os: windows
+#     network: mgmt
+#     ip: 192.168.20.31
+#     mac: "52:54:00:1b:00:1f"
+#     vcpu: 4
+#     memory_mb: 8192
+#     disk_gb: 80
+#     windows:
+#       iso: WINSERV22.iso     # a kvm_lab_media name
+#       image_index: 2         # install.wim index (2: Standard, Desktop Experience)
+#
+# What it gets: a static address on its network (resolvers from the network's
+# `dns`), the Windows FIPS policy from first boot, the sandbox CA in the
+# machine Root store, a WinRM HTTPS listener (5986) on a certificate the
+# sandbox CA issues, no HTTP listener, and a local `ansible` administrator
+# who can log in with a client certificate (mapped to the account) or with
+# Basic over HTTPS. Not NTLM or CredSSP: both need MD4, which a FIPS-mode
+# client refuses.
+#
+# Keys and passwords are generated on the KVM host and stay there (see
+# kvm_lab_secret_dir / kvm_lab_pki_dir). The answer file has to carry the
+# passwords, so the seed CD that holds it is ejected and deleted once WinRM
+# answers. BIOS boot, SATA disk and an e1000e NIC: Windows has inbox drivers
+# for all three, so nothing is injected into setup.
+
+# Files staged into the bastion repo's lab image directory (the bastion has
+# the internet path) and fetched by the KVM host, each pinned by SHA-256.
+#   - {name: WINSERV22.iso, url: "https://.../WINSERV22.iso", sha256: "3e4f..."}
+kvm_lab_media: []
+
+kvm_lab_windows_os_variant: win2k22
+# A Windows install from ISO is the slowest thing the lab does: about 20-30
+# minutes on an m5.metal with emulated SATA, most of it before WinRM exists.
+kvm_lab_windows_wait_timeout: 3600
+# Host names for the WinRM certificate: <vm>.<subdomain>.<cluster_domain>.
+kvm_lab_dns_subdomain: lab
+
+# On the KVM host, root-only: generated passwords (Administrator, ansible, the
+# PFX transport passphrase) and the WinRM key pairs. Read them from here when
+# a client needs them -- AAP gets the ansible client certificate and key.
+kvm_lab_secret_dir: /etc/kvm-lab
+kvm_lab_pki_dir: /etc/pki/kvm-lab
 
 # Define-only guests for Redfish demos: a libvirt domain with a blank disk, a
 # CD-ROM for virtual media and a NIC, never started here. sushy-emulator lists

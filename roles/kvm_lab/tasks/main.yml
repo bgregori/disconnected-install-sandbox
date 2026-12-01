@@ -17,8 +17,11 @@
   ansible.builtin.include_tasks: ocp_nics.yml
   when: kvm_lab_ocp_node_networks | length > 0
 
+# Windows guests install from ISO with an answer file (windows.yml); every
+# other entry boots the RHEL guest image with cloud-init (vms.yml).
 - name: build the lab vms
-  ansible.builtin.include_tasks: vms.yml
+  ansible.builtin.include_tasks:
+    file: "{{ 'windows.yml' if kvm_lab_vm.os | default('rhel') == 'windows' else 'vms.yml' }}"
   loop: "{{ kvm_lab_vms }}"
   loop_control:
     loop_var: kvm_lab_vm
