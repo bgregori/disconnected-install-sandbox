@@ -7,7 +7,8 @@ description: Generate the agent ISO, transfer it to the KVM host, and boot the V
 
 This guide covers the post-provisioning steps to generate an OpenShift agent-based
 installer ISO on the registry host, transfer it to the KVM host, and boot the VMs
-from it using Redfish virtual media.
+from it using Redfish virtual media. It ends by replacing the cluster's self-signed API and
+ingress certificates with ones from the sandbox root CA.
 
 ## Prerequisites
 
@@ -25,6 +26,12 @@ from it using Redfish virtual media.
   [Node clock not synchronised](#node-clock-not-synchronised-nodeclocknotsynchronising).
 - Each VM has a secondary disk (`vdb`) for LVM Storage when the selected
   topology enables one (`sno` and `compact` do; `standard` does not)
+- `nmstate` is installed on the registry host (Phase 2 installs it). `agent create image`
+  validates each host's `networkConfig` by running the host's own `nmstatectl`, before it
+  ever unpacks the copy it embeds in the ISO. Without the package it stops with
+  `install nmstate package, exec: "nmstatectl": executable file not found`. It fails
+  before consuming `install-config.yaml` and `agent-config.yaml`, so after
+  `sudo dnf install nmstate` the same command simply works.
 
 ## 1. Prepare installer configs on the registry host
 
@@ -91,8 +98,8 @@ additionalTrustBundle: |
 > ```
 >
 > Paste its contents in place of the `additionalTrustBundle` stub above. The same directory holds
-> `registry.crt`/`.key` for `mirror-registry`, and `api`/`ingress` pairs to apply after the cluster
-> is up — its `README.md` has those commands.
+> `registry.crt`/`.key` for `mirror-registry`, and the `api`/`ingress` pairs you apply once the
+> cluster is up, in [§8](#8-replace-the-api-and-ingress-certificates).
 
 ### agent-config.yaml
 
@@ -406,6 +413,172 @@ Or directly on the node:
 ```bash
 ssh -i ~/.ssh/disconnected-sandbox.pem core@10.0.2.100
 sudo oc --kubeconfig=/etc/kubernetes/static-pod-resources/kube-apiserver-certs/secrets/node-kubeconfigs/lb-ext.kubeconfig get clusterversion
+```
+
+## 8. Replace the API and ingress certificates
+
+The installer always brings the cluster up on its own self-signed certificates.
+`install-config.yaml` has no field for the API or ingress serving certificate, so this
+step comes after install, every time. Until you do it, the console and every `*.apps`
+route present a certificate from `CN=ingress-operator@<timestamp>`, and the API presents
+one from `kube-apiserver-lb-signer`. Neither chains to the sandbox root CA, so browsers
+and `curl` reject them even on a workstation that trusts that CA.
+
+Phase 2 already issued the replacements: `api.crt`/`.key` and `ingress.crt`/`.key` in
+`artifacts/pki/cluster/`, signed by the sandbox root CA. Ingress goes first, because it
+fixes the console on its own. The API comes second, because replacing that certificate
+also breaks the installer's kubeconfig until you update it (step 4).
+
+### 1. Copy the certificates to the registry host
+
+On the machine you ran Ansible from, in the repo root:
+
+```bash
+ssh registry-sandbox 'mkdir -m 0700 -p ~/ocp-installer/certs'
+scp artifacts/pki/cluster/{api,ingress}.{crt,key} artifacts/pki/sandbox-ca.crt \
+  registry-sandbox:~/ocp-installer/certs/
+```
+
+Only leaf keys leave the controller. The root CA key stays in `artifacts/pki/`.
+
+The rest of the steps run on the registry host:
+
+```bash
+ssh registry-sandbox
+export KUBECONFIG=~/ocp-installer/auth/kubeconfig
+cd ~/ocp-installer/certs
+```
+
+### 2. Make sure the cluster trusts the sandbox CA
+
+The console and OAuth operators reach their own routes through ingress. Once ingress serves
+a sandbox-signed certificate, those operators need the cluster-wide proxy to trust the
+sandbox CA. If it doesn't, `authentication` and `console` go Degraded with x509 errors.
+
+```bash
+oc get proxy cluster -o jsonpath='{.spec.trustedCA.name}{"\n"}'
+```
+
+If this prints `user-ca-bundle`, the cluster already trusts the CA. That's the result
+when `install-config.yaml` set `additionalTrustBundlePolicy: Always`. Go to step 3.
+
+If it prints nothing, the cluster was installed with the default policy. In that case
+`user-ca-bundle` holds the sandbox CA but nothing uses it yet. Point the proxy at it:
+
+```bash
+oc patch proxy cluster --type=merge -p '{"spec":{"trustedCA":{"name":"user-ca-bundle"}}}'
+oc get mcp     # wait until every pool shows UPDATED=True, UPDATING=False
+```
+
+### 3. Replace the ingress certificate
+
+```bash
+oc create secret tls ingress-cert \
+  --cert=ingress.crt --key=ingress.key -n openshift-ingress
+
+oc patch ingresscontroller.operator default -n openshift-ingress-operator \
+  --type=merge -p '{"spec":{"defaultCertificate":{"name":"ingress-cert"}}}'
+
+sleep 15      # give the operator time to update the deployment first
+oc -n openshift-ingress rollout status deployment/router-default
+```
+
+Without the pause, `rollout status` can check the deployment before the operator has
+updated it and report the old routers as already rolled out.
+
+Check that the route now chains to the sandbox CA:
+
+```bash
+curl -sS --cacert sandbox-ca.crt -o /dev/null -w '%{http_code}\n' \
+  https://console-openshift-console.apps.ocp.<domain>
+# 200
+```
+
+`oc get co authentication console ingress` should settle at `Available=True`,
+`Degraded=False` within a few minutes.
+
+### 4. Add the sandbox CA to the kubeconfig
+
+The installer's kubeconfig embeds the cluster's own CAs and trusts nothing else, so the
+system trust store doesn't help. Once the API serves the sandbox-signed certificate,
+every `oc` command fails with `x509: certificate signed by unknown authority`. Add the
+sandbox CA *before* switching, and keep the original CAs. That way `oc` keeps working
+while the API servers roll over one at a time.
+
+```bash
+cp ../auth/kubeconfig ../auth/kubeconfig.orig
+
+CLUSTER=$(oc config view -o jsonpath='{.clusters[0].name}')
+oc config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' \
+  | base64 -d > kubeconfig-ca.crt
+cat kubeconfig-ca.crt sandbox-ca.crt > kubeconfig-ca-bundle.crt
+oc config set-cluster "$CLUSTER" --certificate-authority=kubeconfig-ca-bundle.crt --embed-certs
+
+oc whoami     # still system:admin
+```
+
+### 5. Replace the API certificate
+
+```bash
+oc create secret tls api-cert \
+  --cert=api.crt --key=api.key -n openshift-config
+
+oc patch apiserver cluster --type=merge -p '{
+  "spec": {"servingCerts": {"namedCertificates": [{
+    "names": ["api.ocp.<domain>"],
+    "servingCertificate": {"name": "api-cert"}
+  }]}}}'
+
+oc adm wait-for-stable-cluster --minimum-stable-period=2m
+```
+
+`kube-apiserver` rolls out a new revision to each control-plane node in turn. Expect this
+to take 10–20 minutes on a compact cluster.
+
+The `names` list holds only `api.ocp.<domain>`. `api-int` stays on the cluster's internal
+certificate, which the nodes and in-cluster clients already trust. Don't add it.
+
+Check:
+
+```bash
+echo | openssl s_client -connect api.ocp.<domain>:6443 -servername api.ocp.<domain> 2>/dev/null \
+  | openssl x509 -noout -issuer
+# issuer=CN=Disconnected Sandbox Root CA
+
+oc whoami     # system:admin, now verified against the sandbox CA
+```
+
+### 6. Trust the sandbox CA on your workstation
+
+To open the console in a browser, your workstation has to trust `artifacts/pki/sandbox-ca.crt`.
+
+macOS:
+
+```bash
+sudo security add-trusted-cert -d -r trustRoot \
+  -k /Library/Keychains/System.keychain artifacts/pki/sandbox-ca.crt
+```
+
+RHEL or Fedora:
+
+```bash
+sudo cp artifacts/pki/sandbox-ca.crt /etc/pki/ca-trust/source/anchors/
+sudo update-ca-trust
+```
+
+Then open `https://console-openshift-console.apps.ocp.<domain>`. `oc login
+https://api.ocp.<domain>:6443` from the workstation now verifies without
+`--insecure-skip-tls-verify`.
+
+Rebuilding the sandbox creates a new root CA with the same name,
+`Disconnected Sandbox Root CA`. If you trusted an earlier one, remove it, because the
+old one no longer signs anything:
+
+```bash
+security find-certificate -a -c "Disconnected Sandbox Root CA" -Z /Library/Keychains/System.keychain \
+  | grep SHA-256
+openssl x509 -in artifacts/pki/sandbox-ca.crt -noout -fingerprint -sha256   # the one to keep
+sudo security delete-certificate -Z <old-sha256> /Library/Keychains/System.keychain
 ```
 
 ## Troubleshooting
