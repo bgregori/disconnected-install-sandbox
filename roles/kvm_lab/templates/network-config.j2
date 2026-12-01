@@ -1,0 +1,10 @@
+version: 2
+ethernets:
+  lab0:
+    match:
+      macaddress: "{{ kvm_lab_vm.mac }}"
+    addresses:
+      - {{ kvm_lab_vm.ip }}/{{ kvm_lab_net.cidr | ansible.utils.ipaddr('prefix') }}
+    routes:
+      - to: 0.0.0.0/0
+        via: {{ kvm_lab_net.gateway }}

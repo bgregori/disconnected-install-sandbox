@@ -1,0 +1,74 @@
+# NAT pod, deliberately as the customer currently runs it: privileged, the
+# setup script as described (ip_forward write, policy routing table 100,
+# blanket MASQUERADE). The hardened version comes after the reproduction.
+#
+#   eth2  inside overlay   192.168.10.1   the copies' gateway, added by the script on top of
+#                                         the IPAM address: with subnets on the NAD, OVN-K 4.22
+#                                         rejects a static ips request on a secondary network
+#                                         ("only supported on primary networks")
+#   eth1  outside bridge   192.168.20.20  EXTERNALIP, gateway 192.168.20.1
+#
+# Runs as a Deployment so the pod comes back after a node drain or deletion. One
+# replica with the Recreate strategy: the pod holds fixed addresses, and the default
+# RollingUpdate would start the new pod before stopping the old one, putting two pods
+# on the same EXTERNALIP. The pods get generated names (natgw-<hash>), so delete any
+# bare Pod named natgw from an earlier run first, or both run with the same address.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: natgw-script
+  namespace: copies
+data:
+  natgw.sh: |
+    #!/bin/bash
+    INSIDE_NET=192.168.10.0/24
+    INSIDE_GW=192.168.10.1/24
+    OUTSIDE_GW=192.168.20.1
+    echo 1 > /proc/sys/net/ipv4/ip_forward
+    # With subnets on the inside NAD, OVN-K assigns eth2 an IP of its own and
+    # ignores a static one; add the gateway address if it is not already there.
+    ip -4 addr show dev eth2 | grep -q "${INSIDE_GW%/*}/" || ip addr add "${INSIDE_GW}" dev eth2
+    ip rule add from "${INSIDE_NET}" table 100
+    ip route add default via "${OUTSIDE_GW}" dev eth1 table 100
+    iptables -t nat -A POSTROUTING -s "${INSIDE_NET}" -o eth1 -j MASQUERADE
+    ip -br addr; ip rule; ip route show table 100; iptables -t nat -S POSTROUTING
+    exec sleep infinity
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: natgw
+  namespace: copies
+  labels:
+    app: natgw
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: natgw
+  template:
+    metadata:
+      labels:
+        app: natgw
+      annotations:
+        k8s.v1.cni.cncf.io/networks: |
+          [
+            {"name": "inside", "interface": "eth2"},
+            {"name": "outside", "interface": "eth1", "ips": ["192.168.20.20/24"]}
+          ]
+    spec:
+      containers:
+        - name: natgw
+          image: registry.ocp.sandbox3584.opentlc.com:8443/init/natgw:rocky9
+          command: ["/bin/bash", "/scripts/natgw.sh"]
+          securityContext:
+            privileged: true
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+      volumes:
+        - name: script
+          configMap:
+            name: natgw-script

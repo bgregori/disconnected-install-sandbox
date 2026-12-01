@@ -1,0 +1,116 @@
+---
+# Lab networks: L2 segments that exist only inside the KVM host.
+#
+# These are for reproducing customer network layouts next to the cluster -- an
+# "outside" network a NAT pod or a VM bridges onto, with targets on it. They
+# never touch the VPC, so the scheme virbr1 needs (a /32 on the bridge, proxy
+# ARP, a host route per VM) does not apply here: that exists because virbr1
+# shares eth0's VPC subnet. A lab segment is its own subnet, so the KVM host
+# takes an ordinary address on it and acts as its gateway.
+#
+# Nothing on a lab segment can reach the VPC or the internet, with one narrow
+# exception: kvm_lab_repo_access lets lab VMs install RPMs from the bastion
+# repo (see tasks/network.yml).
+kvm_lab_networks:
+  - name: ext
+    bridge: br-lab-ext
+    cidr: 192.168.20.0/24
+    gateway: 192.168.20.1
+
+# Lab networks every OCP node gets an extra NIC on, by name from
+# kvm_lab_networks. The NIC is attached to the stored domain definition only,
+# so it appears on the node's next power cycle -- the Redfish boot of the agent
+# ISO when the lab is built before install, or a ForceRestart afterwards.
+kvm_lab_ocp_node_networks:
+  - ext
+
+# OCP node NIC MACs are derived, not random, so agent-config.yaml and the
+# NodeNetworkConfigurationPolicy can name them before the VM ever boots:
+#   <prefix>:<network index>:<node ip last octet>
+# ocp-master-0 (10.0.2.100) on the first lab network -> 52:54:00:1a:00:64
+kvm_lab_ocp_nic_mac_prefix: "52:54:00:1a"
+
+# Lab VMs, built from the RHEL 9 KVM guest image with cloud-init.
+#
+# nfs_exports turns the VM into an NFS server. Exports default to `secure`
+# (source port < 1024), the RHEL default and the usual customer setting. A NAT
+# hop that rewrites the source port above 1023 gets "access denied" from a
+# secure export, which is one of the things this lab exists to reproduce, so
+# add `insecure` deliberately rather than by default.
+kvm_lab_vms:
+  - name: lab-nfs
+    network: ext
+    ip: 192.168.20.10
+    mac: "52:54:00:1b:00:0a"
+    vcpu: 2
+    memory_mb: 4096
+    disk_gb: 40
+    nfs_exports:
+      - path: /srv/nfs/test
+        clients: 192.168.20.0/24
+        options: rw,sync,no_root_squash
+
+kvm_lab_dir: /var/lib/libvirt/images/lab
+kvm_lab_os_variant: rhel9.0
+kvm_lab_vm_wait_timeout: 900
+kvm_lab_ssh_user: cloud-user
+kvm_lab_ssh_public_key_file: "{{ ssh_key_path }}.pub"
+
+kvm_lab_firewall_zone: sandbox-lab
+
+# Lab VMs reach exactly one thing outside their segment: the bastion yum repo,
+# masqueraded behind the KVM host's own address. The VPC has no route back to
+# a lab subnet, so without the masquerade the replies would go nowhere. Set
+# false to seal the segments completely, once the VMs have their packages.
+kvm_lab_repo_access: true
+kvm_lab_repo_policy: sandbox-lab-repo
+
+# --- bastion side -----------------------------------------------------------
+
+# RPMs the lab needs, added to the bastion repo next to the Phase 2 set.
+# xorriso builds the cloud-init seed ISOs on the KVM host; nfs-utils serves the
+# exports and lets the KVM host test-mount them from the gateway.
+#
+# The sssd family is not optional, and is the whole family on purpose.
+# sssd-common carries a conditional dependency, (sssd-nfs-idmap = <its own
+# version> if libnfsidmap), and nfs-utils pulls in libnfsidmap. Two traps:
+#
+# - `dnf download --resolve` does not follow conditional dependencies, so
+#   sssd-nfs-idmap has to be named or the repo never gets it.
+# - The bastion downloads the CURRENT sssd-nfs-idmap, but the hosts run the
+#   sssd their AMI shipped (2.9.8 against 2.9.9 on sandbox3584), and the
+#   version must match exactly. Staging every sssd/libsss package the hosts
+#   carry lets dnf upgrade the family in lockstep to the staged version. The
+#   guest image gets the same treatment, whatever sssd it was built with.
+kvm_lab_bastion_packages:
+  - nfs-utils
+  - xorriso
+  - tcpdump
+  - sssd-nfs-idmap
+  - sssd-common
+  - sssd-client
+  - sssd-kcm
+  - libsss_idmap
+  - libsss_nss_idmap
+  - libsss_sudo
+  - libsss_certmap
+
+# Must match bastion_repo_base_dir / bastion_repo_name. The lab writes into the
+# repo Phase 2 built rather than standing up a second one.
+kvm_lab_bastion_repo_dir: /var/www/html/repos
+kvm_lab_bastion_repo_name: rhel9-local
+
+# The guest image comes from the containerDisk Red Hat publishes for
+# OpenShift Virtualization: the qcow2 sits under /disk in the image. The
+# bastion pulls it (it is the only host with internet and credentials) and
+# serves the qcow2 from the repo docroot the KVM host already trusts.
+kvm_lab_guest_image: registry.redhat.io/rhel9/rhel-guest-image:latest
+kvm_lab_image_dir_name: lab-images
+kvm_lab_base_image_name: rhel9-guest.qcow2
+
+# registry.redhat.io needs credentials: a container auth file on the operator
+# workstation, normally the Red Hat pull secret. Same file, and the same -e,
+# as the Keycloak image staging uses:
+#   -e bastion_repo_registry_auth_file=~/pull-secret.json
+kvm_lab_registry_auth_file: "{{ bastion_repo_registry_auth_file | default('') }}"
+kvm_lab_registry_auth_dest: /root/.config/containers/registry-pull-auth.json

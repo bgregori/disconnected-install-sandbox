@@ -1,0 +1,58 @@
+#cloud-config
+{% set exports = kvm_lab_vm.nfs_exports | default([]) %}
+users:
+  - name: {{ kvm_lab_ssh_user }}
+    groups: wheel
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - {{ kvm_lab_ssh_public_key }}
+
+# The CA goes in with write_files (init stage) so the repo below can name it as
+# sslcacert: the yum repo is written in the config stage and packages install in
+# the final stage, both before runcmd could run update-ca-trust.
+write_files:
+  - path: /etc/pki/ca-trust/source/anchors/sandbox-ca.crt
+    permissions: "0644"
+    content: |
+      {{ kvm_lab_ca | trim | indent(6) }}
+{% if exports | length > 0 %}
+  - path: /etc/exports.d/lab.exports
+    permissions: "0644"
+    content: |
+{% for export in exports %}
+      {{ export.path }} {{ export.clients }}({{ export.options }})
+{% endfor %}
+{% endif %}
+
+yum_repos:
+  bastion-local:
+    name: Bastion Local Repository
+    baseurl: {{ bastion_repo_url }}/{{ kvm_lab_bastion_repo_name }}
+    enabled: true
+    gpgcheck: false
+    sslcacert: /etc/pki/ca-trust/source/anchors/sandbox-ca.crt
+
+packages:
+  - tcpdump
+{% if exports | length > 0 %}
+  - nfs-utils
+{% endif %}
+{% for pkg in kvm_lab_vm.packages | default([]) %}
+  - {{ pkg }}
+{% endfor %}
+
+runcmd:
+  - update-ca-trust
+{% for export in exports %}
+  - mkdir -p {{ export.path }}
+  - chmod 0777 {{ export.path }}
+  - echo "{{ kvm_lab_vm.name }}:{{ export.path }} -- lab nfs export" > {{ export.path }}/README
+{% endfor %}
+{% if exports | length > 0 %}
+  - systemctl enable --now nfs-server
+  - exportfs -ra
+  - >-
+    if systemctl -q is-active firewalld; then
+    firewall-cmd --permanent --add-service=nfs --add-service=mountd --add-service=rpc-bind &&
+    firewall-cmd --reload; fi
+{% endif %}

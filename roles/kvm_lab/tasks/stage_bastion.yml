@@ -1,0 +1,136 @@
+---
+# Bastion half of the lab: everything that needs the internet. Run with
+#   include_role: {name: kvm_lab, tasks_from: stage_bastion.yml}
+# on the bastion, before the KVM host half (tasks/main.yml), which fetches
+# what this stages over the repo's existing HTTPS listener.
+
+- name: assert a registry auth file was supplied
+  ansible.builtin.assert:
+    that:
+      - kvm_lab_registry_auth_file | length > 0
+    fail_msg: >-
+      The lab VMs boot from the RHEL guest image on registry.redhat.io, which
+      needs credentials. Pass -e bastion_repo_registry_auth_file=~/pull-secret.json.
+
+- name: download the lab packages into the bastion repo
+  ansible.builtin.command:
+    cmd: >-
+      dnf download --resolve --alldeps
+      --destdir={{ kvm_lab_bastion_repo_dir }}/{{ kvm_lab_bastion_repo_name }}
+      {{ kvm_lab_bastion_packages | join(' ') }}
+  register: kvm_lab_dnf_download
+  changed_when: "'No package downloaded' not in kvm_lab_dnf_download.stdout"
+
+- name: refresh the repo metadata
+  ansible.builtin.command:
+    cmd: "createrepo --update {{ kvm_lab_bastion_repo_dir }}/{{ kvm_lab_bastion_repo_name }}"
+  changed_when: true
+
+# Same reset bastion_repo does after its own createrepo. Under the STIG umask
+# (077) the RPMs dnf just downloaded and the repodata createrepo just rewrote
+# are root-only, httpd answers 403 for repomd.xml, and EVERY private host loses
+# its package repo -- not just the lab.
+- name: give httpd read access to the repo
+  ansible.builtin.file:
+    path: "{{ kvm_lab_bastion_repo_dir }}"
+    owner: apache
+    group: apache
+    mode: "0755"
+    recurse: true
+
+- name: install podman on the bastion
+  ansible.builtin.dnf:
+    name: podman
+    state: present
+
+- name: create the registry auth directory
+  ansible.builtin.file:
+    path: "{{ kvm_lab_registry_auth_dest | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+- name: place the registry auth file on the bastion
+  ansible.builtin.copy:
+    src: "{{ kvm_lab_registry_auth_file }}"
+    dest: "{{ kvm_lab_registry_auth_dest }}"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: check whether the guest image is already pulled
+  ansible.builtin.command:
+    cmd: "podman image exists {{ kvm_lab_guest_image }}"
+  register: kvm_lab_image_present
+  changed_when: false
+  failed_when: false
+
+- name: pull the guest image
+  ansible.builtin.command:
+    cmd: "podman pull --authfile {{ kvm_lab_registry_auth_dest }} {{ kvm_lab_guest_image }}"
+  when: kvm_lab_image_present.rc != 0
+  changed_when: true
+
+- name: create the lab image directory in the repo docroot
+  ansible.builtin.file:
+    path: "{{ kvm_lab_bastion_repo_dir }}/{{ kvm_lab_image_dir_name }}"
+    state: directory
+    owner: apache
+    group: apache
+    mode: "0755"
+
+# A containerDisk is FROM scratch with the qcow2 under /disk and no command,
+# so `podman create` has nothing to run; mounting the image as root reads the
+# file straight out of the layer instead. The qcow2 name carries the RHEL
+# minor version and changes between images, hence the find.
+- name: mount the guest image
+  ansible.builtin.command:
+    cmd: "podman image mount {{ kvm_lab_guest_image }}"
+  register: kvm_lab_image_mount
+  changed_when: false
+
+- name: find the qcow2 inside the guest image
+  ansible.builtin.find:
+    paths: "{{ kvm_lab_image_mount.stdout | trim }}/disk"
+    patterns: "*.qcow2"
+  register: kvm_lab_image_qcow2
+
+- name: assert the guest image holds exactly one qcow2
+  ansible.builtin.assert:
+    that:
+      - kvm_lab_image_qcow2.files | length == 1
+    fail_msg: >-
+      Expected one qcow2 under /disk in {{ kvm_lab_guest_image }}, found
+      {{ kvm_lab_image_qcow2.files | map(attribute='path') | list }}.
+
+- name: copy the qcow2 into the repo docroot
+  ansible.builtin.copy:
+    src: "{{ kvm_lab_image_qcow2.files[0].path }}"
+    dest: "{{ kvm_lab_bastion_repo_dir }}/{{ kvm_lab_image_dir_name }}/{{ kvm_lab_base_image_name }}"
+    remote_src: true
+    owner: apache
+    group: apache
+    # 0755, not 0644: the recursive reset above applies 0755 to everything
+    # under the docroot, and two different modes would flip on every run.
+    mode: "0755"
+
+- name: unmount the guest image
+  ansible.builtin.command:
+    cmd: "podman image unmount {{ kvm_lab_guest_image }}"
+  changed_when: false
+
+- name: restore selinux contexts on the repo docroot
+  ansible.builtin.command:
+    cmd: "restorecon -Rv {{ kvm_lab_bastion_repo_dir }}"
+  register: kvm_lab_restorecon
+  changed_when: kvm_lab_restorecon.stdout | length > 0
+
+# Handed to the KVM host half through hostvars, so get_url there replaces the
+# local copy exactly when the staged image changes.
+- name: checksum the staged guest image
+  ansible.builtin.stat:
+    path: "{{ kvm_lab_bastion_repo_dir }}/{{ kvm_lab_image_dir_name }}/{{ kvm_lab_base_image_name }}"
+    checksum_algorithm: sha256
+  register: kvm_lab_staged_image

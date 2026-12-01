@@ -243,6 +243,7 @@ roles/keycloak_idp          Phase 2 — RHBK OIDC identity provider (podman + Po
 roles/kvm_host              Phase 2 — KVM/libvirt host with OCP node VMs (optional)
 roles/redfish_bmc           Phase 2 — sushy-emulator Redfish BMC (optional)
 roles/ocp_node_prep         Phase 2 — OCP node prerequisites and validation
+roles/kvm_lab               Optional — lab networks + target VMs inside the KVM host (playbooks/lab_nfs_egress.yml)
 inventory/                  Dynamic inventory (aws_ec2 plugin) + group_vars
 files/rpms/                 Staging directory for offline RPM bundles (gitignored)
 artifacts/pki/              Sandbox root CA + pre-issued cluster certificates (gitignored)

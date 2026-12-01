@@ -1,0 +1,164 @@
+---
+# Build one lab VM (kvm_lab_vm). Included once per entry in kvm_lab_vms.
+#
+# The VM boots the RHEL guest image as a thin overlay and configures itself
+# with cloud-init from a NoCloud seed ISO: static address on its lab network,
+# the sandbox key for kvm_lab_ssh_user, the sandbox CA, the bastion repo, and
+# for NFS VMs the exports. cloud-init applies the seed once per instance-id,
+# so editing a seed does not reconfigure a VM that already exists -- remove
+# the VM (virsh undefine --remove-all-storage) and rerun to rebuild it.
+
+- name: create the lab directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  loop:
+    - "{{ kvm_lab_dir }}"
+    - "{{ kvm_lab_dir }}/seed/{{ kvm_lab_vm.name }}"
+
+- name: set the staged guest image checksum
+  ansible.builtin.set_fact:
+    kvm_lab_base_image_checksum: >-
+      {{ hostvars[groups['role_bastion'][0]].kvm_lab_staged_image.stat.checksum | default('') }}
+
+# With a checksum (the bastion half ran in this play run) get_url replaces the
+# local copy when the staged image changes. Without one it only fetches when
+# the file is missing. Existing overlays keep their backing file either way:
+# a new base image is only used by VMs built after it arrives.
+#
+# No owner/group: libvirt chowns a running VM's backing file to qemu, and
+# forcing root back on every run is churn at best. It is created root-owned.
+- name: fetch the guest image from the bastion
+  ansible.builtin.get_url:
+    url: "{{ bastion_repo_url }}/{{ kvm_lab_image_dir_name }}/{{ kvm_lab_base_image_name }}"
+    dest: "{{ kvm_lab_dir }}/{{ kvm_lab_base_image_name }}"
+    checksum: "{{ ('sha256:' ~ kvm_lab_base_image_checksum) if kvm_lab_base_image_checksum | length > 0 else omit }}"
+    mode: "0644"
+
+- name: read the sandbox ca for the guest
+  ansible.builtin.slurp:
+    src: "{{ sandbox_ca_cert_path }}"
+  register: kvm_lab_ca_pem
+
+- name: render the cloud-init seed
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ kvm_lab_dir }}/seed/{{ kvm_lab_vm.name }}/{{ item }}"
+    owner: root
+    group: root
+    mode: "0600"
+  loop:
+    - user-data
+    - meta-data
+    - network-config
+  register: kvm_lab_seed_files
+  vars:
+    kvm_lab_net: "{{ kvm_lab_networks | selectattr('name', 'equalto', kvm_lab_vm.network) | first }}"
+    kvm_lab_ca: "{{ kvm_lab_ca_pem.content | b64decode }}"
+    kvm_lab_ssh_public_key: "{{ lookup('ansible.builtin.file', kvm_lab_ssh_public_key_file | expanduser) }}"
+
+- name: check for the cloud-init seed iso
+  ansible.builtin.stat:
+    path: "{{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}-seed.iso"
+  register: kvm_lab_seed_iso
+
+- name: build the cloud-init seed iso
+  ansible.builtin.command:
+    cmd: >-
+      xorriso -as genisoimage -quiet
+      -output {{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}-seed.iso
+      -volid cidata -joliet -rock
+      user-data meta-data network-config
+    chdir: "{{ kvm_lab_dir }}/seed/{{ kvm_lab_vm.name }}"
+  changed_when: true
+  when: kvm_lab_seed_files is changed or not kvm_lab_seed_iso.stat.exists
+
+- name: create the vm disk as an overlay on the guest image
+  ansible.builtin.command:
+    cmd: >-
+      qemu-img create -f qcow2 -F qcow2
+      -b {{ kvm_lab_dir }}/{{ kvm_lab_base_image_name }}
+      {{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}.qcow2 {{ kvm_lab_vm.disk_gb }}G
+    creates: "{{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}.qcow2"
+
+# Files created by get_url, xorriso and qemu-img do not all pick up
+# virt_image_t on their own, and libvirt cannot open what is labelled
+# otherwise. The failure is a permission denied that never says SELinux.
+#
+# Safe against running VMs: libvirt's svirt_image_t / virt_content_t labels are
+# customizable types, which restorecon without -F leaves alone -- it prints
+# "not reset as customized" for them, hence matching on Relabeled only.
+- name: label the lab images for libvirt
+  ansible.builtin.command:
+    cmd: "restorecon -Rv {{ kvm_lab_dir }}"
+  register: kvm_lab_restorecon
+  changed_when: "'Relabeled' in kvm_lab_restorecon.stdout"
+
+- name: check whether the vm exists
+  ansible.builtin.command:
+    cmd: "virsh dominfo {{ kvm_lab_vm.name }}"
+  register: kvm_lab_dominfo
+  changed_when: false
+  failed_when: false
+
+- name: create the vm
+  ansible.builtin.command:
+    cmd: >-
+      virt-install --import --noautoconsole
+      --name {{ kvm_lab_vm.name }}
+      --vcpus {{ kvm_lab_vm.vcpu }}
+      --memory {{ kvm_lab_vm.memory_mb }}
+      --os-variant {{ kvm_lab_os_variant }}
+      --disk path={{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}.qcow2,bus=virtio
+      --disk path={{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}-seed.iso,device=cdrom,bus=sata
+      --network bridge={{ kvm_lab_bridge }},model=virtio,mac={{ kvm_lab_vm.mac }}
+      --graphics vnc,listen=127.0.0.1
+      --serial pty
+  changed_when: true
+  when: kvm_lab_dominfo.rc != 0
+  vars:
+    kvm_lab_bridge: "{{ (kvm_lab_networks | selectattr('name', 'equalto', kvm_lab_vm.network) | first).bridge }}"
+
+- name: set the vm to autostart
+  ansible.builtin.command:
+    cmd: "virsh autostart {{ kvm_lab_vm.name }}"
+  changed_when: false
+
+# First boot: cloud-init grows the disk, installs packages from the bastion
+# repo, then starts the services. A few minutes on an m5.metal.
+- name: wait for the vm to answer ssh
+  ansible.builtin.wait_for:
+    host: "{{ kvm_lab_vm.ip }}"
+    port: 22
+    timeout: "{{ kvm_lab_vm_wait_timeout }}"
+
+- name: wait for nfs to answer
+  ansible.builtin.wait_for:
+    host: "{{ kvm_lab_vm.ip }}"
+    port: 2049
+    timeout: "{{ kvm_lab_vm_wait_timeout }}"
+  when: kvm_lab_vm.nfs_exports | default([]) | length > 0
+
+- name: list the exports the vm offers
+  ansible.builtin.command:
+    cmd: "showmount --no-headers -e {{ kvm_lab_vm.ip }}"
+  register: kvm_lab_showmount
+  changed_when: false
+  when: kvm_lab_vm.nfs_exports | default([]) | length > 0
+
+- name: assert every export is offered
+  ansible.builtin.assert:
+    that:
+      - kvm_lab_showmount.stdout_lines | map('split') | map('first') | list is superset(
+          kvm_lab_vm.nfs_exports | map(attribute='path') | list)
+    fail_msg: >-
+      {{ kvm_lab_vm.name }} offers {{ kvm_lab_showmount.stdout_lines }} but should export
+      {{ kvm_lab_vm.nfs_exports | map(attribute='path') | list }}. From the workstation:
+      ssh -J kvm-sandbox {{ kvm_lab_ssh_user }}@{{ kvm_lab_vm.ip }} sudo cat /var/log/cloud-init-output.log
+    success_msg: >-
+      {{ kvm_lab_vm.name }} ({{ kvm_lab_vm.ip }}) exports
+      {{ kvm_lab_vm.nfs_exports | map(attribute='path') | join(', ') }}
+  when: kvm_lab_vm.nfs_exports | default([]) | length > 0

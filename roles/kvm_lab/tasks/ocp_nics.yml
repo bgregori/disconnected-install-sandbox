@@ -1,0 +1,100 @@
+---
+# One extra virtio NIC per OCP node per lab network in
+# kvm_lab_ocp_node_networks, with a derived MAC (see defaults).
+#
+# --config only: the NIC goes into the stored definition and appears on the
+# node's next power cycle. That is deliberate. Hot-plugging into a running node
+# needs a free PCIe root port, which the minimal q35 domain does not reserve,
+# and a running agent install is the last thing to disturb. Every path to a
+# booted node already includes a Redfish power action (§4 and §6 of the agent
+# install guide), and those start the domain from the stored definition.
+
+# Rendered as YAML text and parsed, the same way group_vars/all.yml builds
+# ocp_nodes -- it keeps the result a list under ansible-core 2.19+ templating.
+- name: compute the lab nic plan for the ocp nodes
+  ansible.builtin.set_fact:
+    kvm_lab_ocp_nics: "{{ (kvm_lab_ocp_nics_yaml | from_yaml) or [] }}"
+  vars:
+    kvm_lab_net_names: "{{ kvm_lab_networks | map(attribute='name') | list }}"
+    kvm_lab_ocp_nics_yaml: |
+      {% for node in ocp_nodes %}
+      {% for net_name in kvm_lab_ocp_node_networks %}
+      {% set net = kvm_lab_networks | selectattr('name', 'equalto', net_name) | first %}
+      {% set mac = '%s:%02x:%02x' | format(kvm_lab_ocp_nic_mac_prefix,
+                                           kvm_lab_net_names.index(net_name),
+                                           node.ip.split('.')[-1] | int) %}
+      - node: {{ node.name }}
+        network: {{ net_name }}
+        bridge: {{ net.bridge }}
+        mac: "{{ mac }}"
+      {% endfor %}
+      {% endfor %}
+
+- name: read the stored interface list of each ocp node
+  ansible.builtin.command:
+    cmd: "virsh domiflist --inactive {{ item.name }}"
+  register: kvm_lab_domiflist
+  changed_when: false
+  loop: "{{ ocp_nodes }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: index the interface lists by node
+  ansible.builtin.set_fact:
+    kvm_lab_node_ifaces: >-
+      {{ dict(kvm_lab_domiflist.results | map(attribute='item.name')
+              | zip(kvm_lab_domiflist.results | map(attribute='stdout') | map('lower'))) }}
+
+- name: attach the lab nics to the stored ocp node definitions
+  ansible.builtin.command:
+    cmd: >-
+      virsh attach-interface --domain {{ item.node }}
+      --type bridge --source {{ item.bridge }}
+      --model virtio --mac {{ item.mac }} --config
+  register: kvm_lab_nic_attach
+  changed_when: true
+  when: item.mac not in kvm_lab_node_ifaces[item.node]
+  loop: "{{ kvm_lab_ocp_nics }}"
+  loop_control:
+    label: "{{ item.node }} {{ item.network }} {{ item.mac }}"
+
+# kvm_host restores a domain from this backup when it finds it undefined. Keep
+# the backup in step with the stored definition, or a restore drops the NIC.
+- name: refresh the domain xml backups
+  ansible.builtin.shell:
+    cmd: >-
+      virsh dumpxml --inactive {{ item }}
+      > /var/lib/libvirt/images/.domain-xml/{{ item }}.xml
+  changed_when: true
+  loop: "{{ kvm_lab_nic_attach.results | selectattr('changed') | map(attribute='item.node') | unique | list }}"
+
+# agent-config.yaml and the NNCP both name the NIC as the guest sees it. RHCOS
+# names a virtio NIC on q35 from its PCI address, enp<bus>s<slot>, and libvirt
+# fixed that address when it stored the attach -- so the name is knowable now,
+# before the node has ever booted with the NIC.
+- name: predict the guest interface name of each lab nic
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      virsh dumpxml --inactive {{ item.node }} | python3 -c '
+      import sys, xml.etree.ElementTree as et
+      for i in et.parse(sys.stdin).getroot().iter("interface"):
+          if i.find("mac").get("address").lower() == "{{ item.mac }}":
+              a = i.find("address")
+              print("enp%ds%d" % (int(a.get("bus"), 16), int(a.get("slot"), 16)))'
+    executable: /bin/bash
+  register: kvm_lab_nic_names
+  changed_when: false
+  loop: "{{ kvm_lab_ocp_nics }}"
+  loop_control:
+    label: "{{ item.node }} {{ item.mac }}"
+
+- name: report the lab nics for agent-config.yaml and the nncp
+  ansible.builtin.debug:
+    msg: >-
+      {{ item.item.node }}: {{ item.item.network }} NIC {{ item.stdout | trim }}
+      (MAC {{ item.item.mac }}) on {{ item.item.bridge }}.
+      Present after the node's next Redfish power cycle.
+  loop: "{{ kvm_lab_nic_names.results }}"
+  loop_control:
+    label: "{{ item.item.node }}"

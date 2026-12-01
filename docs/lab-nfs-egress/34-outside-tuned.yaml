@@ -1,0 +1,22 @@
+# Outside leg, with the tuning plugin turning on IPv4 forwarding for the whole pod.
+# all.forwarding also flips interfaces already attached -- the OVN inside eth2, which
+# is listed first in the pod's annotation and cannot carry the plugin itself. Both
+# keys must be on the CNI sysctl allowlist first: 35-cni-sysctl-allowlist.yaml.
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: outside
+  namespace: copies
+spec:
+  config: |
+    {
+      "cniVersion": "0.3.1",
+      "name": "outside",
+      "plugins": [
+        {"type": "bridge", "bridge": "br-ext", "ipam": {"type": "static"}},
+        {"type": "tuning", "sysctl": {
+          "net.ipv4.conf.all.forwarding": "1",
+          "net.ipv4.conf.IFNAME.forwarding": "1"
+        }}
+      ]
+    }

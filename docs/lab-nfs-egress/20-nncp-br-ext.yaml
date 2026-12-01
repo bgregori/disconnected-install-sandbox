@@ -1,0 +1,22 @@
+# Linux bridge on the lab NIC. No address: the node itself never talks on the
+# outside network, only the NAT pod's eth1 does, through the bridge NAD.
+apiVersion: nmstate.io/v1
+kind: NodeNetworkConfigurationPolicy
+metadata:
+  name: br-ext
+spec:
+  desiredState:
+    interfaces:
+      - name: br-ext
+        type: linux-bridge
+        state: up
+        ipv4:
+          enabled: false
+        ipv6:
+          enabled: false
+        bridge:
+          options:
+            stp:
+              enabled: false
+          port:
+            - name: enp6s0

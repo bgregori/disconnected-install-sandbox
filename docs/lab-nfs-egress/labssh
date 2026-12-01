@@ -1,0 +1,7 @@
+#!/bin/bash
+# labssh <ip> '<command>' -- run on a kvm_lab VM (cloud-user, via the KVM host)
+ip="$1"; shift
+ssh -q -F ~/.ssh/config.d/disconnected-sandbox -J kvm-sandbox \
+  -o UserKnownHostsFile=$HOME/.ssh/known_hosts.disconnected-sandbox -o StrictHostKeyChecking=accept-new \
+  -i ~/.ssh/disconnected-sandbox.pem "cloud-user@${ip}" "$@" 2>&1 \
+  | grep -v -E '^(\*\*|You are|provided|device|-The|-At|-Comm|-This|-Notw|purposes|\(LE\)|communications|for any|to protect|or CI|by attorneys|Agreement|network operations|to routine|$)'

@@ -1,0 +1,138 @@
+---
+# The lab bridges go in a zone of their own. Two firewalld behaviours matter:
+#
+# - Frames between two VMs on the same bridge can cross the FORWARD hook, with
+#   the bridge as both in- and out-interface (once br_netfilter is loaded,
+#   which container tooling does). A zone without forwarding enabled drops
+#   them, which looks exactly like a broken NAT pod. Intra-zone forwarding
+#   (`forward: true`) lets the segment, and routing between lab segments, work.
+#
+# - Forwarding between zones is denied unless a policy allows it, so a lab
+#   segment cannot reach the VPC. The one policy below opens the bastion repo
+#   and nothing else.
+
+- name: create the lab firewalld zone
+  ansible.posix.firewalld:
+    zone: "{{ kvm_lab_firewall_zone }}"
+    state: present
+    permanent: true
+  notify: reload firewalld
+
+# The zone has to exist at runtime before NetworkManager can put a bridge in it
+# and before the immediate rules below can apply to it.
+- name: load the new zone into the running firewall
+  ansible.builtin.meta: flush_handlers
+
+- name: allow forwarding within the lab zone
+  ansible.posix.firewalld:
+    zone: "{{ kvm_lab_firewall_zone }}"
+    forward: true
+    state: enabled
+    permanent: true
+    immediate: true
+
+- name: create the lab bridges
+  community.general.nmcli:
+    conn_name: "{{ item.bridge }}"
+    ifname: "{{ item.bridge }}"
+    type: bridge
+    ip4: "{{ item.gateway }}/{{ item.cidr | ansible.utils.ipaddr('prefix') }}"
+    method4: manual
+    method6: disabled
+    stp: false
+    zone: "{{ kvm_lab_firewall_zone }}"
+    autoconnect: true
+    state: present
+  loop: "{{ kvm_lab_networks }}"
+  loop_control:
+    label: "{{ item.bridge }} {{ item.cidr }}"
+
+- name: read the lab bridge connection states
+  ansible.builtin.command:
+    cmd: "nmcli -g GENERAL.STATE connection show {{ item.bridge }}"
+  register: kvm_lab_bridge_state
+  changed_when: false
+  failed_when: false
+  loop: "{{ kvm_lab_networks }}"
+  loop_control:
+    label: "{{ item.bridge }}"
+
+- name: activate the lab bridges
+  ansible.builtin.command:
+    cmd: "nmcli connection up {{ item.item.bridge }}"
+  changed_when: true
+  when: item.stdout | trim != 'activated'
+  loop: "{{ kvm_lab_bridge_state.results }}"
+  loop_control:
+    label: "{{ item.item.bridge }}"
+
+# --- the one way out: lab vms to the bastion repo --------------------------
+
+- name: find the firewalld zone of the vpc interface
+  ansible.builtin.command:
+    cmd: "firewall-cmd --get-zone-of-interface={{ ansible_default_ipv4.interface }}"
+  register: kvm_lab_vpc_zone
+  changed_when: false
+  failed_when: false
+
+- name: find the default firewalld zone
+  ansible.builtin.command:
+    cmd: firewall-cmd --get-default-zone
+  register: kvm_lab_default_zone
+  changed_when: false
+
+# An interface with no explicit zone falls into the default zone.
+- name: set the vpc egress zone
+  ansible.builtin.set_fact:
+    kvm_lab_egress_zone: >-
+      {{ kvm_lab_vpc_zone.stdout | trim
+         if kvm_lab_vpc_zone.rc == 0 and kvm_lab_vpc_zone.stdout | trim | length > 0
+         else kvm_lab_default_zone.stdout | trim }}
+
+# The policy module does not exist in ansible.posix, so this is firewall-cmd,
+# made idempotent by querying each setting before adding it. The rich rule is
+# the whole allowlist; the policy target stays CONTINUE, so everything else
+# falls through to the default inter-zone deny.
+- name: allow lab vms to reach the bastion repo
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      fc() { firewall-cmd --permanent "$@" >/dev/null 2>&1; }
+      p={{ kvm_lab_repo_policy }}
+      dst='destination address="{{ bastion_private_ip }}/32"'
+      rule="rule family=\"ipv4\" $dst port port=\"{{ bastion_repo_port }}\" protocol=\"tcp\" accept"
+      changed=0
+      if ! firewall-cmd --permanent --get-policies | tr ' ' '\n' | grep -qx "$p"; then
+        fc --new-policy "$p"; changed=1
+      fi
+      fc --policy "$p" --query-ingress-zone {{ kvm_lab_firewall_zone }} \
+        || { fc --policy "$p" --add-ingress-zone {{ kvm_lab_firewall_zone }}; changed=1; }
+      fc --policy "$p" --query-egress-zone {{ kvm_lab_egress_zone }} \
+        || { fc --policy "$p" --add-egress-zone {{ kvm_lab_egress_zone }}; changed=1; }
+      fc --policy "$p" --query-masquerade \
+        || { fc --policy "$p" --add-masquerade; changed=1; }
+      fc --policy "$p" --query-rich-rule="$rule" \
+        || { fc --policy "$p" --add-rich-rule="$rule"; changed=1; }
+      echo "changed=$changed"
+    executable: /bin/bash
+  register: kvm_lab_repo_policy_result
+  changed_when: "'changed=1' in kvm_lab_repo_policy_result.stdout"
+  notify: reload firewalld
+  when: kvm_lab_repo_access | bool
+
+- name: seal the lab off from the bastion repo
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      if firewall-cmd --permanent --get-policies | tr ' ' '\n' | grep -qx {{ kvm_lab_repo_policy }}; then
+        firewall-cmd --permanent --delete-policy={{ kvm_lab_repo_policy }} >/dev/null
+        echo changed=1
+      fi
+    executable: /bin/bash
+  register: kvm_lab_repo_seal
+  changed_when: "'changed=1' in kvm_lab_repo_seal.stdout"
+  notify: reload firewalld
+  when: not kvm_lab_repo_access | bool
+
+- name: apply the repo policy before any vm boots
+  ansible.builtin.meta: flush_handlers

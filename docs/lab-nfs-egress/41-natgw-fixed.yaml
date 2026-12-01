@@ -1,0 +1,71 @@
+# NAT pod with the routing fixes found in the lab (iif rule, both connected routes in
+# table 100) and an idempotent, self-checking script. Still privileged with blanket
+# MASQUERADE -- hardening (narrow SCC, default-deny FORWARD) is the next step.
+#
+#   eth2  inside overlay   192.168.10.1   the copies' gateway, added by the script on top of
+#                                         the IPAM address: with subnets on the NAD, OVN-K 4.22
+#                                         rejects a static ips request on a secondary network
+#                                         ("only supported on primary networks")
+#   eth1  outside bridge   192.168.20.20  EXTERNALIP, gateway 192.168.20.1
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: natgw-script
+  namespace: copies
+data:
+  natgw.sh: |
+    #!/bin/bash
+    # Fixed version, verified on 4.22.22: VM -> NFS (TCP 2049, NFSv4.2 mount, write) works.
+    set -euo pipefail
+    INSIDE_NET=192.168.10.0/24
+    INSIDE_GW=192.168.10.1/24
+    OUTSIDE_NET=192.168.20.0/24
+    OUTSIDE_GW=192.168.20.1
+    TABLE=100
+    echo 1 > /proc/sys/net/ipv4/ip_forward
+    ip -4 addr show dev eth2 | grep -q "${INSIDE_GW%/*}/" || ip addr add "${INSIDE_GW}" dev eth2
+    # 1. Match traffic ARRIVING from the copies (iif), not "from <inside subnet>": the
+    #    pod's own gateway address is inside that subnet, so a from-rule also hijacks the
+    #    pod's ARP reverse-path check (strict rp_filter drops the ARP) and its replies.
+    ip rule del from "${INSIDE_NET}" table "${TABLE}" 2>/dev/null || true
+    ip rule show | grep -q "iif eth2 lookup ${TABLE}" || ip rule add iif eth2 table "${TABLE}"
+    # 2. Table 100 needs the connected routes of BOTH legs, not just a default: without
+    #    the outside one, hosts on the outside subnet are reached via the gateway, which
+    #    hairpins the flow asymmetrically and its conntrack drops it as INVALID.
+    ip route replace "${INSIDE_NET}" dev eth2 table "${TABLE}"
+    ip route replace "${OUTSIDE_NET}" dev eth1 table "${TABLE}"
+    ip route replace default via "${OUTSIDE_GW}" dev eth1 table "${TABLE}"
+    iptables -t nat -C POSTROUTING -s "${INSIDE_NET}" -o eth1 -j MASQUERADE 2>/dev/null \
+      || iptables -t nat -A POSTROUTING -s "${INSIDE_NET}" -o eth1 -j MASQUERADE
+    # Self-checks: fail the pod rather than run half-configured.
+    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ]
+    ip route get 192.168.10.50 from "${INSIDE_GW%/*}" | grep -q "dev eth2"
+    ip route get 192.168.20.10 from 192.168.10.50 iif eth2 | grep -q "dev eth1"
+    ip -br addr; ip rule; ip route show table "${TABLE}"; iptables -t nat -S POSTROUTING
+    exec sleep infinity
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: natgw
+  namespace: copies
+  annotations:
+    k8s.v1.cni.cncf.io/networks: |
+      [
+        {"name": "inside", "interface": "eth2"},
+        {"name": "outside", "interface": "eth1", "ips": ["192.168.20.20/24"]}
+      ]
+spec:
+  containers:
+    - name: natgw
+      image: registry.ocp.sandbox3584.opentlc.com:8443/init/natgw:rocky9
+      command: ["/bin/bash", "/scripts/natgw.sh"]
+      securityContext:
+        privileged: true
+      volumeMounts:
+        - name: script
+          mountPath: /scripts
+  volumes:
+    - name: script
+      configMap:
+        name: natgw-script

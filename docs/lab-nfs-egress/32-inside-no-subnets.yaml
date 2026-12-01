@@ -1,0 +1,31 @@
+# Inside overlay THE PROPOSED FIX: no subnets. No IPAM; port security checks MAC only,
+# so the NAT pod can receive traffic addressed to other IPs and forward it.
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: inside
+  namespace: copies
+spec:
+  config: |
+    {
+      "cniVersion": "0.4.0",
+      "name": "copies-net",
+      "type": "ovn-k8s-cni-overlay",
+      "topology": "layer2",
+      "netAttachDefName": "copies/inside"
+    }
+---
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: inside
+  namespace: copies-b
+spec:
+  config: |
+    {
+      "cniVersion": "0.4.0",
+      "name": "copies-net",
+      "type": "ovn-k8s-cni-overlay",
+      "topology": "layer2",
+      "netAttachDefName": "copies-b/inside"
+    }
