@@ -91,7 +91,10 @@
           -o ProxyJump={{ kvm_lab_ssh_jump_host }}
           -o StrictHostKeyChecking=no
         kvm_lab_guest_fips: "{{ item.fips | default(false) }}"
-      loop: "{{ kvm_lab_vms }}"
+      # Windows guests finish themselves (answer file + setup script) and
+      # are checked over WinRM from the KVM host instead.
+      loop: "{{ kvm_lab_vms | rejectattr('os', 'defined') | list
+                + kvm_lab_vms | selectattr('os', 'defined') | rejectattr('os', 'equalto', 'windows') | list }}"
       loop_control:
         label: "{{ item.name }}"
 

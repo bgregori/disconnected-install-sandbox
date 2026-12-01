@@ -516,18 +516,40 @@
         label: "{{ item.item.name }}"
       when: kvm_lab_vms is defined
 
-    - name: check each lab vm answers ssh on its primary address
+    # SSH for Linux guests, WinRM HTTPS for Windows guests.
+    - name: check each lab vm answers on its management port
       ansible.builtin.wait_for:
         host: >-
           {{ (((item.nics | default([{'ip': item.ip}]))
                | selectattr('gateway', 'defined') | selectattr('gateway') | list)
               or item.nics | default([{'ip': item.ip}])) | map(attribute='ip') | first }}
-        port: 22
+        port: "{{ 5986 if item.os | default('rhel') == 'windows' else 22 }}"
         timeout: 15
       loop: "{{ kvm_lab_vms | default([]) }}"
       loop_control:
-        label: "{{ item.name }}"
+        label: "{{ item.name }} {{ 'winrm-https' if item.os | default('rhel') == 'windows' else 'ssh' }}"
       when: kvm_lab_vms is defined
+
+    # Windows guests: the WinRM listener must chain to the sandbox root, like
+    # every other TLS endpoint, and refuse anonymous requests.
+    - name: check the winrm tls chain and anonymous refusal
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          v=$(echo | openssl s_client -connect {{ item.ip }}:5986 -verify_return_error 2>&1 |
+              grep -E "^ *Verify return code:" | tail -1)
+          a=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --cacert {{ sandbox_ca_cert_path }} \
+              -H 'Content-Type: application/soap+xml;charset=UTF-8' -d '<x/>' https://{{ item.ip }}:5986/wsman || true)
+          echo "$v | anonymous=$a"
+        executable: /bin/bash
+      register: validate_lab_winrm
+      changed_when: false
+      failed_when: >-
+        'Verify return code: 0 (ok)' not in validate_lab_winrm.stdout
+        or 'anonymous=401' not in validate_lab_winrm.stdout
+      loop: "{{ kvm_lab_vms | default([]) | selectattr('os', 'defined') | selectattr('os', 'equalto', 'windows') | list }}"
+      loop_control:
+        label: "{{ item.name }}"
 
     - name: read the redfish-only guests
       ansible.builtin.command:

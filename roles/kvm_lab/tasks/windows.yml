@@ -1,0 +1,288 @@
+---
+# Build one Windows guest (kvm_lab_vm with os: windows) from the vendor ISO.
+# Included once per such entry in kvm_lab_vms. See the Windows section of
+# defaults/main.yml for what the guest ends up with.
+#
+# Install happens once: an existing domain is never reinstalled, only checked.
+# To rebuild, `virsh undefine --remove-all-storage <name>` and rerun.
+
+- name: set the facts for {{ kvm_lab_vm.name }}
+  ansible.builtin.set_fact:
+    kvm_lab_win_net: "{{ kvm_lab_networks | selectattr('name', 'equalto', kvm_lab_vm.network) | first }}"
+    kvm_lab_win_fqdn: "{{ kvm_lab_vm.name }}.{{ kvm_lab_dns_subdomain }}.{{ cluster_domain }}"
+    kvm_lab_win_secret_dir: "{{ kvm_lab_secret_dir }}/{{ kvm_lab_vm.name }}"
+    kvm_lab_win_pki_dir: "{{ kvm_lab_pki_dir }}/{{ kvm_lab_vm.name }}"
+    kvm_lab_win_seed_dir: "{{ kvm_lab_dir }}/seed/{{ kvm_lab_vm.name }}"
+    kvm_lab_win_seed_iso: "{{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}-seed.iso"
+    kvm_lab_win_media: "{{ kvm_lab_media | selectattr('name', 'equalto', kvm_lab_vm.windows.iso) | first }}"
+    kvm_lab_win_winrm_sources: >-
+      {{ ([(kvm_lab_networks | selectattr('name', 'equalto', kvm_lab_vm.network) | first).cidr]
+          + (kvm_lab_ingress_rules | map(attribute='sources') | flatten)) | unique }}
+
+# --- credentials, generated here and kept here ------------------------------
+
+- name: create the secret directory for {{ kvm_lab_vm.name }}
+  ansible.builtin.file:
+    path: "{{ kvm_lab_win_secret_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+# Prefix guarantees Windows' complexity rule (upper, lower, digit, symbol);
+# token_urlsafe alone sometimes has no digit.
+- name: generate the guest passwords for {{ kvm_lab_vm.name }}
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      umask 077
+      python3 -c 'import secrets; print("Kl1-" + secrets.token_urlsafe(18))' > {{ (kvm_lab_win_secret_dir ~ '/' ~ item) | quote }}
+    creates: "{{ kvm_lab_win_secret_dir }}/{{ item }}"
+    executable: /bin/bash
+  loop:
+    - administrator.pass
+    - ansible.pass
+    - winrm.pfxpass
+
+- name: read the guest passwords for {{ kvm_lab_vm.name }}
+  ansible.builtin.slurp:
+    src: "{{ kvm_lab_win_secret_dir }}/{{ item }}"
+  register: kvm_lab_win_passwords
+  loop:
+    - administrator.pass
+    - winrm.pfxpass
+  no_log: true
+
+- name: hold the passwords for the answer file and the pfx
+  ansible.builtin.set_fact:
+    kvm_lab_win_admin_password: "{{ kvm_lab_win_passwords.results[0].content | b64decode | trim }}"
+    kvm_lab_win_pfx_password: "{{ kvm_lab_win_passwords.results[1].content | b64decode | trim }}"
+  no_log: true
+
+# Keys generated on this host, CSRs signed by the sandbox CA on the controller
+# (roles/pki issue.yml), so the guest's TLS chains to the sandbox root.
+- name: issue the winrm server certificate for {{ kvm_lab_vm.name }}
+  ansible.builtin.include_role:
+    name: pki
+    tasks_from: issue.yml
+  vars:
+    pki_issue_name: "{{ kvm_lab_vm.name }}-winrm"
+    pki_issue_common_name: "{{ kvm_lab_win_fqdn }}"
+    pki_issue_sans:
+      - "DNS:{{ kvm_lab_win_fqdn }}"
+      - "IP:{{ kvm_lab_vm.ip }}"
+    pki_issue_dir: "{{ kvm_lab_win_pki_dir }}"
+
+# The UPN subject alternative name (ansible@localhost) is what Windows maps to
+# the local account; EKU must be client authentication.
+- name: issue the ansible client certificate for {{ kvm_lab_vm.name }}
+  ansible.builtin.include_role:
+    name: pki
+    tasks_from: issue.yml
+  vars:
+    pki_issue_name: "{{ kvm_lab_vm.name }}-winrm-client"
+    pki_issue_common_name: ansible
+    pki_issue_sans:
+      - "otherName:1.3.6.1.4.1.311.20.2.3;UTF8:ansible@localhost"
+    pki_issue_extended_key_usage:
+      - clientAuth
+    pki_issue_dir: "{{ kvm_lab_win_pki_dir }}"
+
+# AES-256-CBC keys and certificates, PBKDF2, HMAC-SHA256 MAC: FIPS-approved,
+# and what Windows Server 2019 and later import. Built with the openssl CLI:
+# community.crypto.openssl_pkcs12 can only do this (encryption_level:
+# compatibility2022) with cryptography >= 38, and RHEL 9 ships older. The
+# passphrase reaches openssl through the environment, never its command line.
+# Rebuilt only when the certificate is newer than the bundle.
+- name: bundle the winrm server certificate for {{ kvm_lab_vm.name }}
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      d={{ kvm_lab_win_pki_dir | quote }}; n={{ (kvm_lab_vm.name ~ '-winrm') | quote }}
+      if [ -s "$d/$n.pfx" ] && [ "$d/$n.pfx" -nt "$d/$n.crt" ]; then echo unchanged; exit 0; fi
+      umask 077
+      openssl pkcs12 -export -name winrm -in "$d/$n.crt" -inkey "$d/$n.key" \
+        -keypbe AES-256-CBC -certpbe AES-256-CBC -macalg sha256 -iter 10000 \
+        -passout env:KVM_LAB_PFX_PASS -out "$d/$n.pfx.tmp"
+      mv "$d/$n.pfx.tmp" "$d/$n.pfx"
+      echo built
+    executable: /bin/bash
+  environment:
+    KVM_LAB_PFX_PASS: "{{ kvm_lab_win_pfx_password }}"
+  register: kvm_lab_win_pfx
+  changed_when: "'built' in kvm_lab_win_pfx.stdout"
+  no_log: true
+
+- name: check the pfx opens with its passphrase
+  ansible.builtin.command:
+    cmd: >-
+      openssl pkcs12 -in {{ kvm_lab_win_pki_dir }}/{{ kvm_lab_vm.name }}-winrm.pfx
+      -noout -passin env:KVM_LAB_PFX_PASS
+  environment:
+    KVM_LAB_PFX_PASS: "{{ kvm_lab_win_pfx_password }}"
+  changed_when: false
+  no_log: true
+
+# --- install, once ----------------------------------------------------------
+
+- name: fetch the installer media from the bastion
+  ansible.builtin.get_url:
+    url: "{{ bastion_repo_url }}/{{ kvm_lab_image_dir_name }}/{{ kvm_lab_win_media.name }}"
+    dest: "{{ kvm_lab_dir }}/{{ kvm_lab_win_media.name }}"
+    checksum: "sha256:{{ kvm_lab_win_media.sha256 }}"
+    mode: "0644"
+
+- name: check whether the domain exists for {{ kvm_lab_vm.name }}
+  ansible.builtin.command:
+    cmd: "virsh dominfo {{ kvm_lab_vm.name }}"
+  register: kvm_lab_win_dominfo
+  changed_when: false
+  failed_when: false
+
+- name: build and start {{ kvm_lab_vm.name }}
+  when: kvm_lab_win_dominfo.rc != 0
+  block:
+    - name: create the seed directory
+      ansible.builtin.file:
+        path: "{{ kvm_lab_win_seed_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: render the answer file and the setup script
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "{{ kvm_lab_win_seed_dir }}/{{ item }}"
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - autounattend.xml
+        - kvm-lab-setup.ps1
+      no_log: true
+
+    - name: put the certificates and passwords on the seed
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ kvm_lab_win_seed_dir }}/{{ item.dest }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - {src: "{{ sandbox_ca_cert_path }}", dest: sandbox-ca.crt}
+        - {src: "{{ kvm_lab_win_pki_dir }}/{{ kvm_lab_vm.name }}-winrm.pfx", dest: winrm.pfx}
+        - {src: "{{ kvm_lab_win_pki_dir }}/{{ kvm_lab_vm.name }}-winrm-client.crt", dest: winrm-client.crt}
+        - {src: "{{ kvm_lab_win_secret_dir }}/winrm.pfxpass", dest: winrm.pfxpass}
+        - {src: "{{ kvm_lab_win_secret_dir }}/ansible.pass", dest: ansible.pass}
+      loop_control:
+        label: "{{ item.dest }}"
+
+    # Windows Setup reads autounattend.xml from the root of any removable
+    # drive, and Joliet keeps the names as written.
+    - name: build the seed iso
+      ansible.builtin.command:
+        cmd: >-
+          xorriso -as genisoimage -quiet
+          -output {{ kvm_lab_win_seed_iso }}
+          -volid KVMLAB -joliet -rock .
+        chdir: "{{ kvm_lab_win_seed_dir }}"
+      changed_when: true
+
+    - name: create the system disk
+      ansible.builtin.command:
+        cmd: >-
+          qemu-img create -f qcow2
+          {{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}.qcow2 {{ kvm_lab_vm.disk_gb }}G
+        creates: "{{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}.qcow2"
+
+    - name: label the lab images for libvirt
+      ansible.builtin.command:
+        cmd: "restorecon -Rv {{ kvm_lab_dir }}"
+      register: kvm_lab_win_restorecon
+      changed_when: "'Relabeled' in kvm_lab_win_restorecon.stdout"
+
+    # --import, not --cdrom: an "install" run makes the first reboot power the
+    # domain off, and Windows Setup reboots several times. Boot order disk
+    # first, then the installer CD: the blank disk falls through to the CD,
+    # and once Setup has written the disk every later boot is from it.
+    - name: create the domain
+      ansible.builtin.command:
+        cmd: >-
+          virt-install --import --noautoconsole
+          --name {{ kvm_lab_vm.name }}
+          --vcpus {{ kvm_lab_vm.vcpu }}
+          --memory {{ kvm_lab_vm.memory_mb }}
+          --os-variant {{ kvm_lab_windows_os_variant }}
+          --disk path={{ kvm_lab_dir }}/{{ kvm_lab_vm.name }}.qcow2,bus=sata,boot.order=1
+          --disk path={{ kvm_lab_dir }}/{{ kvm_lab_win_media.name }},device=cdrom,bus=sata,boot.order=2
+          --disk path={{ kvm_lab_win_seed_iso }},device=cdrom,bus=sata
+          --network bridge={{ kvm_lab_win_net.bridge }},model=e1000e,mac={{ kvm_lab_vm.mac }}
+          --graphics vnc,listen=127.0.0.1
+          --video vga
+      changed_when: true
+
+- name: set the domain to autostart for {{ kvm_lab_vm.name }}
+  ansible.builtin.command:
+    cmd: "virsh autostart {{ kvm_lab_vm.name }}"
+  changed_when: false
+
+# The setup script opens 5986 as its last step.
+- name: wait for winrm https on {{ kvm_lab_vm.name }}
+  ansible.builtin.wait_for:
+    host: "{{ kvm_lab_vm.ip }}"
+    port: 5986
+    timeout: "{{ kvm_lab_windows_wait_timeout }}"
+
+# --- prove it ---------------------------------------------------------------
+
+# WS-Management Identify: anonymous must be refused, and both logins accepted,
+# over TLS this host verifies against the sandbox root. The Authorization
+# value is how a WinRM client asks for certificate (mutual) authentication.
+# The Basic password goes to curl on stdin, never on its command line.
+- name: check the winrm logins on {{ kvm_lab_vm.name }}
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      url=https://{{ kvm_lab_vm.ip }}:5986/wsman
+      body='<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:wsmid="http://schemas.dmtf.org/wbem/wsman/identity/1/wsmanidentity.xsd"><s:Header/><s:Body><wsmid:Identify/></s:Body></s:Envelope>'
+      c() { curl -s -o /dev/null -w '%{http_code}' --max-time 30 --cacert {{ sandbox_ca_cert_path }} \
+              -H 'Content-Type: application/soap+xml;charset=UTF-8' -d "$body" "$@" "$url" || true; }
+      anon=$(c)
+      cert=$(c --cert {{ kvm_lab_win_pki_dir }}/{{ kvm_lab_vm.name }}-winrm-client.crt \
+               --key {{ kvm_lab_win_pki_dir }}/{{ kvm_lab_vm.name }}-winrm-client.key \
+               -H 'Authorization: http://schemas.dmtf.org/wbem/wsman/1/wsman/secprofile/https/mutual')
+      basic=$(printf 'user = "ansible:%s"\n' "$(cat {{ kvm_lab_win_secret_dir }}/ansible.pass)" | c -K - --basic)
+      echo "anonymous=$anon certificate=$cert basic=$basic"
+    executable: /bin/bash
+  register: kvm_lab_win_logins
+  changed_when: false
+  retries: 10
+  delay: 15
+  until: "'anonymous=401 certificate=200 basic=200' in kvm_lab_win_logins.stdout"
+
+# --- the seed CD carries the passwords: take it away -------------------------
+
+- name: find the seed cd in the domain
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      virsh domblklist --details {{ kvm_lab_vm.name }} | awk '$4 == "{{ kvm_lab_win_seed_iso }}" {print $3}'
+    executable: /bin/bash
+  register: kvm_lab_win_seed_target
+  changed_when: false
+
+- name: eject the seed cd from {{ kvm_lab_vm.name }}
+  ansible.builtin.command:
+    cmd: "virsh change-media {{ kvm_lab_vm.name }} {{ kvm_lab_win_seed_target.stdout | trim }} --eject --live --config --force"
+  changed_when: true
+  when: kvm_lab_win_seed_target.stdout | trim | length > 0
+
+- name: delete the seed for {{ kvm_lab_vm.name }}
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - "{{ kvm_lab_win_seed_iso }}"
+    - "{{ kvm_lab_win_seed_dir }}"

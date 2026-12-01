@@ -1,0 +1,57 @@
+# First-logon setup for a kvm_lab Windows guest (roles/kvm_lab/tasks/windows.yml).
+# Runs once, as Administrator, from the seed CD. Opening TCP 5986 in the
+# firewall is the LAST step, so WinRM answering from outside means every step
+# before it finished.
+$ErrorActionPreference = 'Stop'
+$seed = Split-Path -Parent $MyInvocation.MyCommand.Path
+Start-Transcript -Path 'C:\Windows\Temp\kvm-lab-setup.log' -Append
+
+# Trust the sandbox root CA for the machine.
+$ca = Import-Certificate -FilePath (Join-Path $seed 'sandbox-ca.crt') -CertStoreLocation 'Cert:\LocalMachine\Root'
+
+# WinRM server certificate, issued by the sandbox CA (key generated on the KVM host).
+$pfxPass = ConvertTo-SecureString ((Get-Content (Join-Path $seed 'winrm.pfxpass') -Raw).Trim()) -AsPlainText -Force
+$server = Import-PfxCertificate -FilePath (Join-Path $seed 'winrm.pfx') -CertStoreLocation 'Cert:\LocalMachine\My' -Password $pfxPass
+
+# HTTPS listener only.
+Enable-PSRemoting -SkipNetworkProfileCheck -Force
+Get-ChildItem 'WSMan:\localhost\Listener' | Where-Object { $_.Keys -contains 'Transport=HTTP' } | Remove-Item -Recurse -Force
+Get-ChildItem 'WSMan:\localhost\Listener' | Where-Object { $_.Keys -contains 'Transport=HTTPS' } | Remove-Item -Recurse -Force
+New-Item -Path 'WSMan:\localhost\Listener' -Transport HTTPS -Address * -HostName '{{ kvm_lab_win_fqdn }}' -CertificateThumbPrint $server.Thumbprint -Force | Out-Null
+# Ask for the client certificate in the initial TLS handshake. Server 2022
+# negotiates TLS 1.3, which has no renegotiation, so a certificate requested
+# after the handshake (the WinRM default) never arrives and certificate login
+# fails. Requested, not required: Basic clients still connect.
+$binding = 'ipport=0.0.0.0:5986'
+netsh http delete sslcert $binding | Out-Null
+netsh http add sslcert $binding certhash=$($server.Thumbprint) appid='{afebb9ad-9b97-4a91-9ab5-daf4d59122f6}' clientcertnegotiation=enable | Out-Null
+Set-Item -Path 'WSMan:\localhost\Service\AllowUnencrypted' -Value $false
+Set-Item -Path 'WSMan:\localhost\Service\Auth\Certificate' -Value $true
+Set-Item -Path 'WSMan:\localhost\Service\Auth\Basic' -Value $true
+Get-NetFirewallRule -Name 'WINRM-HTTP-In-TCP*' -ErrorAction SilentlyContinue | Disable-NetFirewallRule
+
+# The ansible administrator: client certificate mapped to the account, or Basic over HTTPS.
+$ansiblePass = ConvertTo-SecureString ((Get-Content (Join-Path $seed 'ansible.pass') -Raw).Trim()) -AsPlainText -Force
+if (-not (Get-LocalUser -Name 'ansible' -ErrorAction SilentlyContinue)) {
+  New-LocalUser -Name 'ansible' -Password $ansiblePass -PasswordNeverExpires -AccountNeverExpires -Description 'Automation (WinRM)' | Out-Null
+}
+Add-LocalGroupMember -Group 'Administrators' -Member 'ansible' -ErrorAction SilentlyContinue
+Import-Certificate -FilePath (Join-Path $seed 'winrm-client.crt') -CertStoreLocation 'Cert:\LocalMachine\TrustedPeople' | Out-Null
+$cred = New-Object System.Management.Automation.PSCredential ('ansible', $ansiblePass)
+Get-ChildItem 'WSMan:\localhost\ClientCertificate' | Remove-Item -Recurse -Force
+New-Item -Path 'WSMan:\localhost\ClientCertificate' -Subject 'ansible@localhost' -URI * -Issuer $ca.Thumbprint -Credential $cred -Force | Out-Null
+
+{% if kvm_lab_win_net.ntp | default([]) | length > 0 %}
+# Time from the network's NTP servers.
+w32tm /config /manualpeerlist:"{{ kvm_lab_win_net.ntp | join(' ') }}" /syncfromflags:manual /update | Out-Null
+Restart-Service w32time
+{% endif %}
+
+Restart-Service WinRM
+
+# Last: let WinRM HTTPS in, from the lab segment and the cluster.
+New-NetFirewallRule -Name 'kvm-lab-winrm-https' -DisplayName 'WinRM HTTPS (kvm_lab)' -Direction Inbound -Protocol TCP -LocalPort 5986 `
+  -RemoteAddress {{ kvm_lab_win_winrm_sources | map('quote') | join(',') }} -Action Allow -Profile Any | Out-Null
+
+New-Item -ItemType File -Path 'C:\Windows\Temp\kvm-lab-setup.done' -Force | Out-Null
+Stop-Transcript

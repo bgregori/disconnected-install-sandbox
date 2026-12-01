@@ -81,6 +81,23 @@
     group: apache
     mode: "0755"
 
+# Installer media (kvm_lab_media), downloaded where the guest image goes and
+# pinned by SHA-256: a changed or truncated file fails here instead of
+# becoming a VM that never finishes installing. get_url with a checksum skips
+# the download when the file is already there and matches.
+- name: stage the installer media in the repo docroot
+  ansible.builtin.get_url:
+    url: "{{ item.url }}"
+    dest: "{{ kvm_lab_bastion_repo_dir }}/{{ kvm_lab_image_dir_name }}/{{ item.name }}"
+    checksum: "sha256:{{ item.sha256 }}"
+    owner: apache
+    group: apache
+    mode: "0755"
+    timeout: 120
+  loop: "{{ kvm_lab_media }}"
+  loop_control:
+    label: "{{ item.name }}"
+
 # A containerDisk is FROM scratch with the qcow2 under /disk and no command,
 # so `podman create` has nothing to run; mounting the image as root reads the
 # file straight out of the layer instead. The qcow2 name carries the RHEL
