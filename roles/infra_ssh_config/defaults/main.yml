@@ -4,7 +4,9 @@ infra_ssh_config_user: ec2-user
 # OCP nodes run RHCOS, whose login user is core -- ec2-user does not exist there.
 infra_ssh_config_node_user: core
 infra_ssh_config_dir: "~/.ssh"
-infra_ssh_config_file: "~/.ssh/config.d/disconnected-sandbox"
+infra_ssh_config_file: "{{ sandbox_ssh_config_file }}"
+# Suffix of every Host alias in that file (bastion-<alias>, ...).
+infra_ssh_config_alias: "{{ sandbox_ssh_alias }}"
 # Sandbox hosts reuse static private IPs across reprovisions, so their host keys
 # change every time. Keep them out of the operator's real known_hosts.
 infra_ssh_config_known_hosts: "{{ sandbox_known_hosts }}"

@@ -406,12 +406,12 @@
 
     - name: remove ssh config stanza
       ansible.builtin.file:
-        path: "~/.ssh/config.d/disconnected-sandbox"
+        path: "{{ sandbox_ssh_config_file }}"
         state: absent
 
     - name: remove sandbox known_hosts
       ansible.builtin.file:
-        path: "~/.ssh/known_hosts.disconnected-sandbox"
+        path: "{{ sandbox_known_hosts }}"
         state: absent
 
     - name: teardown complete

@@ -1,42 +1,42 @@
-Host bastion-sandbox
+Host bastion-{{ infra_ssh_config_alias }}
     HostName {{ infra_ec2_bastion_eip }}
     User {{ infra_ssh_config_user }}
     IdentityFile {{ infra_ssh_config_key_path }}
     UserKnownHostsFile {{ infra_ssh_config_known_hosts }}
     StrictHostKeyChecking accept-new
 
-Host services-sandbox
+Host services-{{ infra_ssh_config_alias }}
     HostName {{ services_private_ip }}
     User {{ infra_ssh_config_user }}
     IdentityFile {{ infra_ssh_config_key_path }}
-    ProxyCommand ssh -W %h:%p bastion-sandbox
+    ProxyCommand ssh -W %h:%p bastion-{{ infra_ssh_config_alias }}
     UserKnownHostsFile {{ infra_ssh_config_known_hosts }}
     StrictHostKeyChecking accept-new
 
-Host registry-sandbox
+Host registry-{{ infra_ssh_config_alias }}
     HostName {{ registry_private_ip }}
     User {{ infra_ssh_config_user }}
     IdentityFile {{ infra_ssh_config_key_path }}
-    ProxyCommand ssh -W %h:%p bastion-sandbox
+    ProxyCommand ssh -W %h:%p bastion-{{ infra_ssh_config_alias }}
     UserKnownHostsFile {{ infra_ssh_config_known_hosts }}
     StrictHostKeyChecking accept-new
 
 {% if enable_kvm_host | default(true) %}
-Host kvm-sandbox
+Host kvm-{{ infra_ssh_config_alias }}
     HostName {{ kvm_private_ip }}
     User {{ infra_ssh_config_user }}
     IdentityFile {{ infra_ssh_config_key_path }}
-    ProxyCommand ssh -W %h:%p bastion-sandbox
+    ProxyCommand ssh -W %h:%p bastion-{{ infra_ssh_config_alias }}
     UserKnownHostsFile {{ infra_ssh_config_known_hosts }}
     StrictHostKeyChecking accept-new
 
 {% endif %}
 {% for node in ocp_nodes %}
-Host {{ node.name }}-sandbox
+Host {{ node.name }}-{{ infra_ssh_config_alias }}
     HostName {{ node.ip }}
     User {{ infra_ssh_config_node_user }}
     IdentityFile {{ infra_ssh_config_key_path }}
-    ProxyCommand ssh -W %h:%p bastion-sandbox
+    ProxyCommand ssh -W %h:%p bastion-{{ infra_ssh_config_alias }}
     UserKnownHostsFile {{ infra_ssh_config_known_hosts }}
     StrictHostKeyChecking accept-new
 

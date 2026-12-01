@@ -64,14 +64,26 @@ ssh_key_path: "~/.ssh/{{ project_tag }}.pem"
 # Set false to delete the key on teardown, as earlier versions always did.
 sandbox_preserve_ssh_key: true
 
+# Name of this sandbox on the operator's workstation. It suffixes every ssh
+# alias (bastion-<alias>, kvm-<alias>, ocp-master-0-<alias>, ...) and names
+# the ssh config (~/.ssh/config.d/disconnected-<alias>) and the known_hosts
+# file below. Give each sandbox you keep at the same time its own alias, so
+# provisioning one does not overwrite the other's helpers: every sandbox uses
+# the same static private IPs, so a shared known_hosts would also turn a
+# switch between them into "REMOTE HOST IDENTIFICATION HAS CHANGED".
+# Lowercase letters, digits and dashes.
+sandbox_ssh_alias: sandbox
+
 # Sandbox-scoped known_hosts. The private IPs below are static and recycled
 # on every rebuild, so sandbox host keys are kept out of the operator's real
 # ~/.ssh/known_hosts. Used by group_vars/private_hosts.yml (the ProxyCommand
 # hop) and by the infra_ssh_config role.
 #
-# ansible.cfg sets the same path literally under [ssh_connection], because
-# an ini file cannot template. Change both together.
-sandbox_known_hosts: "~/.ssh/known_hosts.{{ project_tag }}"
+# Ansible's own connections read it through ansible_ssh_extra_args below
+# (ansible.cfg cannot template, and the plays reset ansible_ssh_common_args).
+sandbox_known_hosts: "~/.ssh/known_hosts.disconnected-{{ sandbox_ssh_alias }}"
+sandbox_ssh_config_file: "~/.ssh/config.d/disconnected-{{ sandbox_ssh_alias }}"
+ansible_ssh_extra_args: "-o UserKnownHostsFile={{ sandbox_known_hosts }}"
 
 # Static private IPs
 bastion_private_ip: "10.0.1.10"
