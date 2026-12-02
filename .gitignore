@@ -32,3 +32,4 @@ __pycache__/
 
 # Static inventory (dynamic only)
 inventory/static_hosts
+.DS_Store
